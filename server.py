@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import sm2
 import migrate_v2
+import paper_import
 
 # ---------- 多用户（纯本地身份标识，最多 3 个账号） ----------
 DEFAULT_UID = "u1"
@@ -750,6 +751,8 @@ VIEWAS_READ_ALLOW = frozenset({
     "/api/browse",
     "/api/accuracy/v2",
     "/api/doubts",
+    "/api/exam/config",
+    "/api/exam/papers",
     "/api/facets",
     "/api/heatmap",
     "/api/idseq",
@@ -1365,6 +1368,23 @@ def ensure_tables():
         db().commit()
     except Exception:
         pass
+    # ---------- 模拟考试的「整卷」清单（跟着题库走，建在 qdb 里） ----------
+    # papers/paper_items 是导入试卷时写下的：这份卷子有哪些题、按什么顺序排。
+    # 题库文件只读时会建表失败，模拟考试自动退回「按 questions.paper 聚合」的老口径。
+    try:
+        db().executescript("""
+        CREATE TABLE IF NOT EXISTS qdb.papers(
+            id TEXT PRIMARY KEY, name TEXT, exam_type TEXT, year TEXT, region TEXT,
+            minutes INTEGER DEFAULT 120, total INTEGER DEFAULT 0,
+            source TEXT DEFAULT 'import', created TEXT);
+        CREATE TABLE IF NOT EXISTS qdb.paper_items(
+            paper_id TEXT NOT NULL, qid TEXT NOT NULL, pos INTEGER DEFAULT 0,
+            module TEXT, category TEXT, PRIMARY KEY(paper_id, qid));
+        """)
+        db().execute("CREATE INDEX IF NOT EXISTS qdb.idx_paper_items ON paper_items(paper_id, pos)")
+        db().commit()
+    except Exception:
+        pass
     # ---------- 云端账号体系（与本地纯昵称账号并存，互不影响） ----------
     db().executescript("""
     CREATE TABLE IF NOT EXISTS cloud_accounts(
@@ -1454,8 +1474,13 @@ def get_setting(key, default=None):
 
 APP_RELEASE_VERSION = app_ver()
 APP_RELEASE_NOTES = ("本次更新：\n"
-                     "新增：今日回溯里每一组练习都能删除，包括误触交卷的那组；删掉的题回到未作答，以后会重新作为新题出现，这组的题数、正确率、答题用时也一并从统计里扣掉；\n"
-                     "优化：删除复习组时，这些题会重新回到待复习，记忆进度撤回到这次复习之前。\n"
+                     "新增：模拟考试只分国考、省考两种模式，可按住国考或省考规则混合组卷，也可直接做某一年的整卷真题；"
+                     "答题界面与练习页完全一致（画笔、划线、笔记、收藏、丢弃、答题卡都在），固定「先答后对」，"
+                     "倒计时到点自动交卷，交卷后逐题看解析并自评记忆强度；\n"
+                     "新增：管理员可以在设置页按整卷导入试卷，导入后「整卷真题」里能直接选到这份卷，重复导入不会产生重复题；\n"
+                     "优化：丢弃已在复习计划里的题时，会同时把它移出复习，待复习数量随之减少；"
+                     "在「已丢弃」里恢复后按原进度回到复习，历史作答记录始终保留；\n"
+                     "修复：丢弃复习中的题后，「今日待复习」与复习计划里仍会统计这道题的问题。\n"
                      "刷新页面即可生效。")
 
 
@@ -1577,6 +1602,21 @@ def discard_filter(uid, alias="q"):
         return ""
     col = (alias + ".") if alias else ""
     return " AND %sqid NOT IN (%s)" % (col, ",".join("'%s'" % x for x in ids))
+
+
+def srs_live(alias="s"):
+    """复习池的唯一口径：这条进度「有记忆状态」且「这道题没被丢弃」。
+
+    丢弃 = 用户明确说「这题我不想再做」，所以它必须同时从三处消失：
+    待复习数 / 复习队列 / 掌握度与错题本统计。作答历史（reviews、practice_items）
+    一律保留 —— 恢复丢弃后按原来的 due 回到复习池，等于「临时从计划里摘出去」。
+
+    alias 传 srs 在该查询里的别名（srs / s / x）。条件里用 user_id 自关联，
+    不额外占用 SQL 占位符，方便直接拼进已有字符串。
+    """
+    a = alias or "srs"
+    return ("{a}.status!='new' AND NOT EXISTS "
+            "(SELECT 1 FROM discarded dsc WHERE dsc.uid={a}.user_id AND dsc.qid={a}.qid)").format(a=a)
 
 # 练习阶段对题干/材料做答案剧透清洗，避免直接泄露正确选项字母
 _ANS_LEAK_PATTERNS = [
@@ -1731,6 +1771,178 @@ def build_where(module, category, kadian):
     if kadian:
         cond.append("q.kadian LIKE ?"); args.append("%" + kadian + "%")
     return (" AND " + " AND ".join(cond)) if cond else "", args
+
+
+# ============ 模拟考试：国考 / 省考 组卷规则 ============
+# 只有两种模式（国考 / 省考），只有一种作答方式（先答后对，前端强制）。
+# 混合出题的模块顺序与题量按真实行测卷的结构走，整卷则直接按年份调出一份真题。
+EXAM_MODULE_ORDER = ["政治理论", "常识判断", "言语理解与表达", "数量关系", "判断推理", "资料分析"]
+
+EXAM_RULES = {
+    "guokao": {
+        "name": "国考",
+        "subs": [
+            {"id": "fushi", "name": "副省级", "minutes": 120, "total": 135, "modules": [
+                ["政治理论", 20], ["常识判断", 15], ["言语理解与表达", 30],
+                ["数量关系", 15], ["判断推理", 35], ["资料分析", 20]]},
+            {"id": "dishi", "name": "地市级", "minutes": 120, "total": 130, "modules": [
+                ["政治理论", 20], ["常识判断", 15], ["言语理解与表达", 30],
+                ["数量关系", 10], ["判断推理", 35], ["资料分析", 20]]},
+            {"id": "xingzheng", "name": "行政执法", "minutes": 120, "total": 130, "modules": [
+                ["政治理论", 20], ["常识判断", 15], ["言语理解与表达", 30],
+                ["数量关系", 10], ["判断推理", 35], ["资料分析", 20]]},
+        ],
+    },
+    "shengkao": {
+        "name": "省考",
+        "subs": [
+            {"id": "liankao", "name": "通用卷（联考结构）", "minutes": 120, "total": 120, "modules": [
+                ["常识判断", 20], ["言语理解与表达", 35], ["数量关系", 10],
+                ["判断推理", 35], ["资料分析", 20]]},
+        ],
+    },
+}
+
+
+def exam_rule(exam_type, sub_id=""):
+    """取某个模式的卷别配置；sub_id 不合法时退回该模式的第一档（默认副省级 / 通用卷）。"""
+    conf = EXAM_RULES.get((exam_type or "").strip() or "guokao") or EXAM_RULES["guokao"]
+    for s in conf["subs"]:
+        if s["id"] == (sub_id or "").strip():
+            return conf, s
+    return conf, conf["subs"][0]
+
+
+def exam_type_of(paper, region=""):
+    """判断一份试卷属于国考还是省考。region='国考' 或卷名里带「国家公务员」即国考。"""
+    p = paper or ""
+    if (region or "").strip() == "国考" or "国家公务员" in p or "国考" in p:
+        return "guokao"
+    return "shengkao"
+
+
+def _mod_order_sql(alias="q"):
+    """按真实行测卷的模块顺序排序（政治理论 → 常识 → 言语 → 数量 → 判断 → 资料）。"""
+    cases = " ".join("WHEN '%s' THEN %d" % (m, i) for i, m in enumerate(EXAM_MODULE_ORDER))
+    a = (alias + ".") if alias else ""
+    return "CASE %smodule %s ELSE 99 END" % (a, cases)
+
+
+def exam_compose(uid, exam_type="guokao", sub_id="", paper=""):
+    """组一份模拟卷：整卷优先（给了 paper 就按整卷出），否则按规则配额混合出题。
+
+    返回 (cards, meta)。丢弃的题一律剔除；混合出题优先抽还没做过的题，
+    某个模块题量不足时用已做过的题补齐，绝不因为「做完了」给一张缺模块的卷子。
+    """
+    conf, sub = exam_rule(exam_type, sub_id)
+    paper = (paper or "").strip()
+    if paper:
+        # 整卷：有导入清单就按 pos 出，没有就按模块顺序 + 题号近似还原
+        items = []
+        try:
+            items = q_all("""SELECT qid FROM qdb.paper_items WHERE paper_id=?""", (paper,))
+        except Exception:
+            items = []
+        dfil = discard_filter(uid, "")
+        if items:
+            seq = [str(r["qid"]) for r in items]
+            rows = []
+            for ch in _chunks(seq, 400):
+                rows += q_all("""SELECT * FROM qdb.questions
+                                 WHERE qid IN (%s)%s""" % (",".join("?" * len(ch)), dfil), tuple(ch))
+            order = {q: i for i, q in enumerate(seq)}
+            rows.sort(key=lambda r: order.get(r["qid"], 99999))
+        else:
+            rows = q_all(f"""SELECT * FROM qdb.questions WHERE paper=?{dfil}
+                             ORDER BY {_mod_order_sql('')}, id""", (paper,))
+        meta = {"exam_type": exam_type, "mode": "paper", "paper": paper,
+                "title": paper, "minutes": int(sub.get("minutes") or 120),
+                "total": len(rows), "rule": None}
+        return [clean_card(r, reveal=False) for r in rows], meta
+
+    rows = []
+    picked_qids = set()
+    for mod, quota in sub["modules"]:
+        quota = int(quota)
+        if quota <= 0:
+            continue
+        got = q_all(f"""SELECT q.* FROM qdb.questions q
+                          LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=?
+                         WHERE q.module=?{discard_filter(uid)}
+                         ORDER BY (CASE WHEN s.qid IS NULL OR s.status='new' THEN 0 ELSE 1 END), RANDOM()
+                         LIMIT ?""", (uid, mod, quota))
+        got = [r for r in got if r["qid"] not in picked_qids]
+        if len(got) < quota:      # 该模块题不够：放宽条件再补（忽略做没做过）
+            need = quota - len(got)
+            extra = q_all(f"""SELECT q.* FROM qdb.questions q
+                              WHERE q.module=?{discard_filter(uid)} AND q.qid NOT IN ({','.join('?' * (len(picked_qids) + len(got))) or "''"})
+                              ORDER BY RANDOM() LIMIT ?""",
+                          (mod, *(list(picked_qids) + [r["qid"] for r in got]), need)) if need else []
+            got += extra
+        got.sort(key=lambda r: EXAM_MODULE_ORDER.index(mod) if mod in EXAM_MODULE_ORDER else 99)
+        rows += got
+        picked_qids.update(r["qid"] for r in got)
+    title = f"{conf['name']} · {sub['name']} 模拟"
+    meta = {"exam_type": exam_type, "mode": "mixed", "paper": "", "title": title,
+            "minutes": int(sub.get("minutes") or 120), "total": len(rows),
+            "rule": [{"module": m, "n": n} for m, n in sub["modules"]]}
+    return [clean_card(r, reveal=False) for r in rows], meta
+
+
+def exam_paper_list(exam_type="", keyword="", limit=300):
+    """可整卷作答的试卷清单：内置真题按 questions.paper 聚合，导入卷读 paper_items 登记表。
+
+    国考 / 省考按卷名与 region 判定；同一份卷只出现一次（内置与导入同名时以导入为准，
+    因为导入的带题序）。
+    """
+    et = (exam_type or "").strip()
+    kw = (keyword or "").strip()
+    out = []
+    try:
+        loose = q_all("""SELECT paper, IFNULL(region,'') region, MAX(IFNULL(year,'')) year, COUNT(*) n
+                           FROM qdb.questions
+                          WHERE IFNULL(paper,'')<>'' AND IFNULL(paper,'')<>'—'
+                          GROUP BY paper HAVING n>=20 ORDER BY year DESC, paper""")
+    except Exception as e:
+        print("[exam] 试卷清单读取失败:", e)
+        loose = []
+    imported = {}
+    try:
+        for r in q_all("""SELECT p.id, p.name, p.exam_type, p.year, p.total, p.minutes,
+                                 IFNULL(p.region,'') region
+                            FROM qdb.papers p ORDER BY p.year DESC, p.name"""):
+            imported[str(r["name"])] = r
+    except Exception:
+        imported = {}
+    for r in loose:
+        name = str(r["paper"])
+        t = exam_type_of(name, r["region"])
+        if et and t != et:
+            continue
+        if kw and kw not in name:
+            continue
+        imp = imported.get(name)
+        out.append({
+            "id": name, "name": name, "exam_type": t,
+            "year": (imp or {}).get("year") or str(r["year"] or ""),
+            "total": int((imp or {}).get("total") or r["n"] or 0),
+            "minutes": int((imp or {}).get("minutes") or 120),
+            "region": r["region"], "imported": bool(imp),
+        })
+    seen = {x["name"] for x in out}
+    for name, r in imported.items():
+        t = r["exam_type"] or exam_type_of(name, r["region"])
+        if et and t != et:
+            continue
+        if kw and kw not in name:
+            continue
+        if name in seen:
+            continue
+        out.append({"id": r["id"], "name": name, "exam_type": t,
+                    "year": str(r["year"] or ""), "total": int(r["total"] or 0),
+                    "minutes": int(r["minutes"] or 120), "region": r["region"], "imported": True})
+    out.sort(key=lambda x: (str(x["year"] or ""), x["name"]), reverse=True)
+    return out[:max(1, int(limit or 300))]
 
 
 # ============ 只读运营面板（/ops）============
@@ -2170,6 +2382,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/admin/account/update": self.api_admin_account_update,
             "/api/admin/account/delete": self.api_admin_account_delete,
             "/api/admin/recalc-study": self.api_admin_recalc_study,
+            "/api/admin/paper/import": self.api_admin_paper_import,
             "/api/backup/run": self.api_backup_run,
             "/api/backup/restore": self.api_backup_restore,
             "/api/backup/delete": self.api_backup_delete,
@@ -2626,12 +2839,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/stats":
             t = today(); uid = need_uid(g("token"))
-            learned = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new'", (uid,))["n"]
+            LIVE = srs_live("srs")
+            learned = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE}", (uid,))["n"]
             total_q = q_total()
             # 丢弃的题不会再被抽到，不能算进「未学新题」的可做池
             dropped_n = q_one("SELECT COUNT(*) n FROM discarded WHERE uid=?", (uid,))["n"]
             due_new = max(0, total_q - learned - dropped_n)   # 没进度行的题都算新题，不必预铺行
-            due_rev = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new' AND due<=?", (uid, t))["n"]
+            due_rev = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE} AND due<=?",
+                            (uid, t))["n"]
             # 今日已练习 = 今日完成（已判分）的题数，与「今日回溯」里的已答题数同一口径
             studied_today = done_by_day(uid, t).get(t, 0)
             # 学习时长：ms 是总时长，下面三段是它的拆解（做题 / 看解析 / 复习）
@@ -2646,15 +2861,16 @@ class Handler(BaseHTTPRequestHandler):
             total_parts = {"answer": int((st_total or {}).get("a") or 0),
                            "analysis": int((st_total or {}).get("an") or 0),
                            "review": int((st_total or {}).get("r") or 0)}
-            wrong_n = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0", (uid,))["n"]
+            wrong_n = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0 AND {LIVE}",
+                            (uid,))["n"]
             fav_n = q_one("SELECT COUNT(*) n FROM favorites WHERE user_id=?", (uid,))["n"]
-            by_mod = q_all("""SELECT q.module m, COUNT(*) total,
-                              SUM(CASE WHEN s.qid IS NOT NULL AND s.status!='new' THEN 1 ELSE 0 END) learned
+            by_mod = q_all(f"""SELECT q.module m, COUNT(*) total,
+                              SUM(CASE WHEN s.qid IS NOT NULL AND {srs_live('s')} THEN 1 ELSE 0 END) learned
                               FROM qdb.questions q LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=?
                               GROUP BY q.module""", (uid,))
-            due_by_mod = q_all("""SELECT q.module m, COUNT(*) n FROM srs s JOIN qdb.questions q ON q.qid=s.qid
-                                  WHERE s.user_id=? AND s.status!='new' AND s.due<=? GROUP BY q.module""", (uid, t))
-            mastery = q_all("SELECT interval FROM srs WHERE user_id=? AND status!='new'", (uid,))
+            due_by_mod = q_all(f"""SELECT q.module m, COUNT(*) n FROM srs s JOIN qdb.questions q ON q.qid=s.qid
+                                  WHERE s.user_id=? AND {srs_live('s')} AND s.due<=? GROUP BY q.module""", (uid, t))
+            mastery = q_all(f"SELECT interval FROM srs WHERE user_id=? AND {LIVE}", (uid,))
             buckets = {"学习中": 0, "初记": 0, "短期": 0, "长期": 0, "稳固": 0}
             for r in mastery:
                 buckets[sm2.mastery_bucket(r["interval"])] += 1
@@ -2673,6 +2889,22 @@ class Handler(BaseHTTPRequestHandler):
             mode = g("mode", "mix")
             size = max(1, min(60, _int(g("size"), 10)))
             uid = need_uid(g("token"))
+            if mode == "exam":
+                # 模拟考试：整卷 / 按国考省考规则混合组卷。题量由规则决定，不受 size 上限约束。
+                cards, meta = exam_compose(uid, g("exam") or "guokao", g("variant") or "", g("paper") or "")
+                if cards:
+                    ensure_srs_rows(uid, [c["qid"] for c in cards])
+                    memo = {}
+                    for ch in _chunks([c["qid"] for c in cards]):
+                        for nt in q_all("SELECT qid,text,updated FROM notes WHERE user_id=? AND qid IN (%s)"
+                                        % ",".join("?" * len(ch)), (uid, *ch)):
+                            memo[nt["qid"]] = nt
+                    for c in cards:
+                        nt = memo.get(c["qid"])
+                        c["note"] = nt["text"] if nt else ""
+                        c["note_updated"] = nt["updated"] if nt else ""
+                return self._send(200, {"mode": "exam", "count": len(cards), "cards": cards,
+                                        "exam": meta})
             cond, args = build_where(g("module"), g("category"), g("kadian"))
             # 丢弃过的题一律不再出现（任何模式：新题 / 错题重练 / 复习到期 / 收藏 / 材料）
             cond += discard_filter(uid)
@@ -2723,14 +2955,14 @@ class Handler(BaseHTTPRequestHandler):
             elif mode == "review":
                 # 今日题目今日不复习：今天已经复习过的题不再回到今天的复习池（避免刚做完又抽到同一题）
                 rows = q_all(f"""SELECT q.* {J}
-                                WHERE s.status!='new' AND s.due<=? AND IFNULL(date(s.last_review),'')<>?{cond}
+                                WHERE {srs_live('s')} AND s.due<=? AND IFNULL(date(s.last_review),'')<>?{cond}
                                 ORDER BY s.due ASC, s.ease ASC LIMIT ?""", (uid, today(), today(), *args, size))
             elif mode == "mix":
                 # 重复练习题优先：答错 > 遗忘(lapses) > 到期复习（此池不受 exclude 限制，刚做错的也能立刻重练）；
                 # 新题仅作补充，且排除近期已练过的，避免无意义重复。
                 # 「今日题目今日不复习」：今天做过的题今天不再自动抽回来，想重做走「错题重练 / 再练今天答错的题」。
                 rows = q_all(f"""SELECT q.* {J}
-                                WHERE 1=1{cond} AND (s.wrong>0 OR s.lapses>0 OR (s.status!='new' AND s.due<=?))
+                                WHERE 1=1{cond} AND (s.wrong>0 OR s.lapses>0 OR ({srs_live('s')} AND s.due<=?))
                                   AND IFNULL(date(s.last_review),'')<>?
                                 ORDER BY (CASE WHEN s.wrong>0 THEN 0 WHEN s.lapses>0 THEN 1 ELSE 2 END),
                                          s.due ASC, RANDOM() LIMIT ?""", (uid, today(), today(), *args, size))
@@ -2944,7 +3176,7 @@ class Handler(BaseHTTPRequestHandler):
             def agg(col):
                 return q_all(f"""SELECT q.{col} k, COUNT(*) n, SUM(s.correct) c, SUM(s.wrong) w
                                 FROM qdb.questions q JOIN srs s ON s.qid=q.qid AND s.user_id=?
-                                WHERE s.status!='new' GROUP BY q.{col} HAVING n>=1 ORDER BY n DESC LIMIT 40""", (uid,))
+                                WHERE {srs_live('s')} GROUP BY q.{col} HAVING n>=1 ORDER BY n DESC LIMIT 40""", (uid,))
             return self._send(200, {
                 "module": agg("module"), "category": agg("category"),
                 "region": agg("region"), "year": agg("year"),
@@ -3048,10 +3280,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/weak":
             uid = need_uid(g("token"))
-            rows = q_all("""SELECT q.kadian kd, q.module m, q.category cat, COUNT(*) seen,
+            rows = q_all(f"""SELECT q.kadian kd, q.module m, q.category cat, COUNT(*) seen,
                             SUM(s.correct) c, SUM(s.wrong) w, SUM(s.lapses) lp, MIN(s.ease) ease
                             FROM qdb.questions q JOIN srs s ON s.qid=q.qid AND s.user_id=?
-                            WHERE s.status!='new' GROUP BY q.kadian
+                            WHERE {srs_live('s')} GROUP BY q.kadian
                             HAVING seen>=1 AND (w>0 OR lp>0)
                             ORDER BY (CAST(w AS REAL)+lp)/seen DESC, ease ASC LIMIT 30""", (uid,))
             for r in rows:
@@ -3109,6 +3341,19 @@ class Handler(BaseHTTPRequestHandler):
             uid = need_uid(g("token"))
             rows = q_all("SELECT * FROM exam_history WHERE user_id=? ORDER BY id DESC LIMIT 30", (uid,))
             return self._send(200, {"rows": rows})
+
+        if path == "/api/exam/config":
+            # 模拟考试只有两种模式，卷别与模块配额由服务端给，前端不再自己猜题量
+            need_uid(g("token"))
+            return self._send(200, {"rules": [
+                {"id": k, "name": v["name"], "subs": v["subs"]} for k, v in EXAM_RULES.items()
+            ]})
+
+        if path == "/api/exam/papers":
+            # 整卷清单：可按国考 / 省考过滤，也可按卷名搜关键字（前端选年份用）
+            need_uid(g("token"))
+            rows = exam_paper_list(g("type") or "", g("q") or "", _int(g("limit"), 300))
+            return self._send(200, {"rows": rows, "count": len(rows)})
 
         # ---------- 账号 ----------
         if path == "/api/users":
@@ -3178,9 +3423,10 @@ class Handler(BaseHTTPRequestHandler):
         # ---------- 功能1：错题本统计 ----------
         if path == "/api/wrongbook/stats":
             uid = need_uid(g("token"))
-            total = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0", (uid,))["n"]
-            mastered = q_one("""SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0
-                                AND wb_status='cleared'""", (uid,))["n"]
+            LIVE = srs_live("srs")
+            total = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0 AND {LIVE}", (uid,))["n"]
+            mastered = q_one(f"""SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0
+                                AND wb_status='cleared' AND {LIVE}""", (uid,))["n"]
             return self._send(200, {"total": total, "mastered": mastered, "pending": total - mastered})
 
         # ---------- 错题/收藏逐题翻阅：返回同序 id 列表，供详情页「上一题 / 下一题」 ----------
@@ -3637,6 +3883,10 @@ class Handler(BaseHTTPRequestHandler):
         if not old:
             return self._send(404, {"error": "没有这道题"})
         pos = 0
+        # 丢之前先看它在不在复习计划里：前端据此提示「已一并移出复习」。
+        # 只读不改 srs——丢弃靠 discarded 表统一排除，恢复后能按原进度回到复习池。
+        was_review = bool(q_one(f"""SELECT 1 x FROM srs WHERE qid=? AND user_id=? AND {srs_live('srs')}""",
+                               (qid, uid)))
         with _LOCK:
             db().execute("INSERT OR REPLACE INTO discarded(uid,qid,ts) VALUES(?,?,?)", (uid, qid, now()))
             if gid:
@@ -3675,7 +3925,8 @@ class Handler(BaseHTTPRequestHandler):
             picked = pick(" AND q.module=?", (old["module"],))
             how = "module"
         if not picked:
-            return self._send(200, {"ok": True, "qid": "", "pos": pos, "card": None, "same": ""})
+            return self._send(200, {"ok": True, "qid": "", "pos": pos, "card": None, "same": "",
+                                    "was_review": was_review})
         ensure_srs_rows(uid, [picked["qid"]])
         if gid:
             with _LOCK:
@@ -3683,6 +3934,7 @@ class Handler(BaseHTTPRequestHandler):
                              (gid, uid, picked["qid"], pos))
                 db().commit()
         return self._send(200, {"ok": True, "qid": picked["qid"], "pos": pos, "same": how,
+                                "was_review": was_review,
                                 "card": clean_card(picked, reveal=False)})
 
     def api_grade(self, p):
@@ -3755,6 +4007,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "no question"})
         uid = need_uid(p.get("token"))
         on = bool(p.get("on", 1))
+        was_review = bool(q_one(f"""SELECT 1 x FROM srs WHERE qid=? AND user_id=? AND {srs_live('srs')}""",
+                               (eqid, uid)))
         with _LOCK:
             if on:
                 db().execute("INSERT OR REPLACE INTO discarded(uid,qid,ts) VALUES(?,?,?)",
@@ -3763,7 +4017,8 @@ class Handler(BaseHTTPRequestHandler):
                 db().execute("DELETE FROM discarded WHERE uid=? AND qid=?", (uid, eqid))
             db().commit()
         n = q_one("SELECT COUNT(*) n FROM discarded WHERE uid=?", (uid,))["n"]
-        return self._send(200, {"ok": True, "on": on, "qid": eqid, "total": n})
+        return self._send(200, {"ok": True, "on": on, "qid": eqid, "total": n,
+                                "was_review": was_review})
 
     # ---------- 完整学习数据备份（JSON 导出 / 导入恢复） ----------
     def api_export_mydata(self, p):
@@ -3931,10 +4186,11 @@ class Handler(BaseHTTPRequestHandler):
         # 日期一律用本地 today()：SQLite 的 date('now') 是 UTC，和 today() 在东八区
         # 每天 00:00-08:00 会差一天，导致「复习计划」的今日待复习与总览对不上。
         t = today()
-        rows = q_all("""SELECT due, COUNT(*) n FROM srs WHERE user_id=? AND status!='new'
+        LIVE = srs_live("srs")
+        rows = q_all(f"""SELECT due, COUNT(*) n FROM srs WHERE user_id=? AND {LIVE}
                         AND due IS NOT NULL AND due > ?
                         GROUP BY due""", (uid, t))
-        today_n = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new' AND due<=?",
+        today_n = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE} AND due<=?",
                         (uid, t))["n"]
         plan = {r["due"]: r["n"] for r in rows}
         return self._send(200, {"today": today_n, "plan": plan,
@@ -3962,6 +4218,17 @@ class Handler(BaseHTTPRequestHandler):
         duration = int(p.get("duration") or 0)
         uid = need_uid(p.get("token"))
         total = len(items); correct = 0
+        if p.get("record_only"):
+            # 统一到练习流之后的「只记成绩」入口：判分与记忆曲线由 /api/grade 负责，
+            # 这里只补一条模考历史，避免同一道题被记两遍进度。
+            total = max(0, _int(p.get("total"), 0)) or total
+            correct = max(0, _int(p.get("correct"), 0))
+            score = round(correct / total * 100, 1) if total else 0
+            with _LOCK:
+                db().execute("""INSERT INTO exam_history(title,total,correct,score,duration,ts,user_id)
+                                VALUES(?,?,?,?,?,?,?)""", (title, total, correct, score, duration, now(), uid))
+                db().commit()
+            return self._send(200, {"ok": True, "total": total, "correct": correct, "score": score})
         eqids = [resolve_qid(int(it.get("id", 0) or 0)) for it in items]
         ensure_srs_rows(uid, [q for q in eqids if q])   # 交卷前统一补行（一次写）
         with _LOCK:
@@ -4214,6 +4481,30 @@ class Handler(BaseHTTPRequestHandler):
         need_admin(p.get("token"))
         dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
         res = recalc_study_time(uid=str(p.get("uid") or "").strip() or None, dry=dry)
+        return self._send(200, res)
+
+    def api_admin_paper_import(self, p):
+        """按「完整试卷」导入习题（管理员）。
+
+        body 既可以直接是 {paper:{…}, items:[…]}，也可以套一层 {data:{…}}。
+        题目写进题库（qdb.questions），卷子清单写进 qdb.papers / qdb.paper_items，
+        模拟考试的「整卷」立刻能选到这份卷。重复导入同一份卷子不会产生重复题：
+        按去标签后的题干认领已有题目复用 qid。
+        """
+        need_admin(p.get("token"))
+        payload = p.get("data") if isinstance(p.get("data"), dict) else p
+        dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
+        try:
+            with _LOCK:
+                res = paper_import.import_paper(db(), payload, dry=dry, prefix="qdb")
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
+        except sqlite3.OperationalError as e:
+            return self._send(500, {"error": "题库写入失败（可能是只读或被占用）：%s" % e})
+        # 题库总数变了，stats 里的缓存要失效
+        global _Q_TOTAL
+        _Q_TOTAL = None
+        res["ok"] = True
         return self._send(200, res)
 
     def api_backup_run(self, p):
@@ -4662,9 +4953,10 @@ class Handler(BaseHTTPRequestHandler):
         full=True 时额外给「各模块进度」与「掌握度分布」（各模块要扫题库，只在详情页算）。
         """
         t = today()
-        learned = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new'", (uid,))["n"]
-        due = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new' AND due<=?", (uid, t))["n"]
-        wrong = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0", (uid,))["n"]
+        LIVE = srs_live("srs")
+        learned = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE}", (uid,))["n"]
+        due = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE} AND due<=?", (uid, t))["n"]
+        wrong = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0 AND {LIVE}", (uid,))["n"]
         today_n = done_by_day(uid, t).get(t, 0)      # 与这位陪读自己的总览同一口径
         # 累计作答 / 正确率同样走「作答流水」：只数 reviews 会漏掉先答后对里没自评的题，
         # 于是出现「今日已练习 74、累计作答却比昨天还少」的错位。
@@ -4691,15 +4983,15 @@ class Handler(BaseHTTPRequestHandler):
             "live": live or {"online": False, "status": "idle"},
         }
         if full:
-            out["by_module"] = q_all("""SELECT q.module m, COUNT(*) total,
-                                        SUM(CASE WHEN s.qid IS NOT NULL AND s.status!='new' THEN 1 ELSE 0 END) learned
+            out["by_module"] = q_all(f"""SELECT q.module m, COUNT(*) total,
+                                        SUM(CASE WHEN s.qid IS NOT NULL AND {srs_live('s')} THEN 1 ELSE 0 END) learned
                                         FROM qdb.questions q LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=?
                                         GROUP BY q.module""", (uid,))
-            out["due_by_module"] = q_all("""SELECT q.module m, COUNT(*) n FROM srs s JOIN qdb.questions q ON q.qid=s.qid
-                                            WHERE s.user_id=? AND s.status!='new' AND s.due<=? GROUP BY q.module""",
+            out["due_by_module"] = q_all(f"""SELECT q.module m, COUNT(*) n FROM srs s JOIN qdb.questions q ON q.qid=s.qid
+                                            WHERE s.user_id=? AND {srs_live('s')} AND s.due<=? GROUP BY q.module""",
                                          (uid, t))
             buckets = {"学习中": 0, "初记": 0, "短期": 0, "长期": 0, "稳固": 0}
-            for r in q_all("SELECT interval FROM srs WHERE user_id=? AND status!='new'", (uid,)):
+            for r in q_all(f"SELECT interval FROM srs WHERE user_id=? AND {LIVE}", (uid,)):
                 buckets[sm2.mastery_bucket(r["interval"])] += 1
             out["mastery"] = buckets
         return out

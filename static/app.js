@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = '20261128a';
+const APP_VER = '20261129a';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -236,7 +236,7 @@ function downloadMd(filename, text) {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
 }
 
-const MODE_LABEL = { new: '新题', mix: '智能复习', review: '复习', wrong: '错题重练', wrongredo: '错题重练', fav: '收藏练习', material: '材料组题' };
+const MODE_LABEL = { new: '新题', mix: '智能复习', review: '复习', wrong: '错题重练', wrongredo: '错题重练', fav: '收藏练习', material: '材料组题', exam: '模拟考试' };
 /* 记忆曲线四档：值对应 SM2 评分（1 again / 3 hard / 4 good / 5 easy），顺序对应键盘 1/2/3/4 */
 const GRADE_DEF = [{ v: 1, n: '忘记' }, { v: 3, n: '困难' }, { v: 4, n: '一般' }, { v: 5, n: '熟悉' }];
 const GRADE_BY_KEY = { '1': 1, '2': 3, '3': 4, '4': 5 };
@@ -278,6 +278,8 @@ function saveSession() {
       tally: S.tally, marked: Array.from(S.marked || []),
       answerMode: S.answerMode, answers: S.answers || {}, spent: S.spent || {},
       gid: S.gid || '', rev: S.rev || {},
+      // 模拟考试的截止时间要跟着快照走：刷新 / 切后台回来，倒计时还是原来那条命
+      examMeta: S.examMeta || null, examDeadline: S.examDeadline || 0,
       kind: 'study', savedAt: Date.now(), cAcc: allElapsed(S), qAcc: qElapsed(S), qQid: S.qQid || null,
       qTimes: S.qTimes || {},
     }));
@@ -324,6 +326,8 @@ function resumeSession() {
     answers: o.answers || {}, spent: o.spent || {}, fulls: {}, submitted: false,
     rev: o.rev || {},
     gid: o.gid || '',
+    examMeta: o.examMeta || null,
+    examDeadline: +o.examDeadline || 0,
   };
   try {
     loadInkStore();                 // 同一标签页刷新后，本次答题已画的笔迹接回来
@@ -674,6 +678,8 @@ function viewStudy() {
    先答后对的选择一直是本地暂存，直到交卷判分才写入，所以回溯里存的正是「对答案那一刻」的状态。 */
 function practiceScope(cfg) {
   cfg = cfg || {};
+  // 模拟考试的范围就是卷子本身：整卷记卷名，混合记模式 + 卷别
+  if (cfg.mode === 'exam') return cfg.paper ? ('整卷 · ' + String(cfg.paper).slice(0, 60)) : (cfg.title || '混合模拟');
   const parts = [];
   if (cfg.kadian) parts.push(String(cfg.kadian).split('/').pop());
   else {
@@ -744,6 +750,13 @@ async function startSession(cfg) {
   if (cfg.year) p.set('year', cfg.year);
   if (cfg.ref) p.set('ref', cfg.ref);
   if (cfg.ids && cfg.ids.length) p.set('ids', cfg.ids.slice(0, 200).join(','));   // 服务端同样只取 200
+  // 模拟考试：卷子由服务端组（整卷 / 按国考省考规则混合），题量不受 size 限制
+  if (cfg.mode === 'exam') {
+    p.delete('size');
+    p.set('exam', cfg.examType || 'guokao');
+    if (cfg.variant) p.set('variant', cfg.variant);
+    if (cfg.paper) p.set('paper', cfg.paper);
+  }
   let res;
   try { res = await API('/api/next?' + p); }
   catch (e) {
@@ -764,6 +777,7 @@ async function startSession(cfg) {
       wrongredo: ['错题本里没有待重练的题', '答错或自评「忘记/困难」的题会回到待重练；都掌握了的题不再重复。'],
       fav: ['还没有收藏任何题目', '练习时在答案页点「⭐ 收藏」即可加入。'],
       material: ['这组材料没有更多题目了', '回到材料组题页选别的材料。'],
+      exam: ['这份卷子暂时没有可用的题', '换一份试卷，或改做「混合模拟」。'],
     }[cfg.mode] || ['这个范围的题都学过啦', '换个模块/大类试试。'];
     app.innerHTML = `<div class="empty"><div class="big">🎉</div>
       <h2>${emptyMsg[0]}</h2><p>${emptyMsg[1]}</p>
@@ -787,6 +801,8 @@ async function startSession(cfg) {
   }
   clearInkStore();                    // 新开一组：上一组的笔迹到此为止
   clearUlStore();                     // 划线同理
+  const examMeta = (cfg.mode === 'exam') ? (res.exam || {}) : null;
+  if (examMeta && !cfg.title) cfg.title = examMeta.title || '模拟考试';
   state.session = {
     mode: cfg.mode, cfg, queue: res.cards, idx: 0,
     revMode: !!cfg.revMode,
@@ -794,10 +810,13 @@ async function startSession(cfg) {
     tally: { done: 0, right: 0, wrong: 0 },
     marked: new Set(), limitOn: !!cfg.limitOn, limits: cfg.limits || loadLimits(),
     ids: cfg.ids || null, cAcc: 0, cRun: Date.now(), qAcc: 0, qRun: Date.now(), qTimes: {}, qQid: null, times: [], timeoutN: 0,
-    answerMode: cfg.answerMode || getAnswerMode(),
+    // 模拟考试只有「先答后对」：不读设置里的答题模式，交卷才判分
+    answerMode: (cfg.mode === 'exam') ? 'deferred' : (cfg.answerMode || getAnswerMode()),
     answers: {}, spent: {}, fulls: {}, submitted: false,
     rev: {},
     gid: cfg.gid || '',
+    examMeta,
+    examDeadline: examMeta ? Date.now() + Math.max(5, +examMeta.minutes || 120) * 60000 : 0,
   };
   addSeen(res.cards.map(c => c.qid));
   renderCard();
@@ -838,9 +857,11 @@ function renderCard() {
     ? `<span class="mode-badge deferred">先答后对</span> 已答 <b>${doneN}</b> / ${S.queue.length}`
     : `<span class="mode-badge">边答边对</span> 本次对 <b style="color:var(--ok)">${S.tally.right}</b> 错 <b style="color:var(--bad)">${S.tally.wrong}</b>${S.timeoutN ? ` &nbsp;·&nbsp; <b style="color:var(--warn)">超时 ${S.timeoutN}</b>` : ''}`;
   // 复习顶栏压短一行（复习条只留「第 x / n 题 · 已评 n / n」），把空间让给下面的答题卡
+  const isExam = S.mode === 'exam';
+  const ppLabel = isExam ? `模拟考试 · ${esc((S.examMeta || {}).title || '')}` : (MODE_LABEL[S.mode] || '练习');
   const ppTxt = isRev(S)
     ? `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; <span id="pp-stat">已评 <b>${revN}</b> / ${S.queue.length}</span>`
-    : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; ${MODE_LABEL[S.mode] || '练习'} &nbsp;·&nbsp; <span id="pp-stat">${ppStat}</span>`;
+    : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; ${ppLabel} &nbsp;·&nbsp; <span id="pp-stat">${ppStat}</span>`;
   app.innerHTML = `
   <div class="progress${isRev(S) ? ' rev-progress' : ''}"><div class="pp-main"><span id="pp-txt">${ppTxt}</span>
     <div class="pbar"><i id="pp-bar" style="width:${doneN / S.queue.length * 100}%"></i></div></div>
@@ -851,6 +872,7 @@ function renderCard() {
       </div>` : ''}
       <button class="pp-home" id="pp-back" type="button" title="暂时退出：本组进度已保存，回总览点「继续上次刷题」可接着做">⏸<span class="pp-lbl"> 暂时退出</span></button>
       <button class="pp-home pp-quit" id="pp-quit" type="button" title="放弃本组：结束并删除这组记录，不再出现在今日回溯">✕<span class="pp-lbl"> 放弃</span></button>
+      ${isExam ? `<button class="exam-left" id="exam-left-box" type="button" title="模考剩余时间：到时自动交卷"><b id="exam-left">--:--</b><small>剩余</small></button>` : ''}
       <button class="qtimer" id="qtimer" type="button" title="左键单击这里可暂停计时"><span id="qt-icon" aria-hidden="true">⏱</span><b id="qt-now">0:00</b><small>/ <span id="qt-all">0:00</span></small><span class="qt-hint" id="qt-hint"></span></button>
       <div id="ctime-box"></div>
     </div></div>
@@ -945,7 +967,35 @@ function renderCard() {
     stopLimitTimer();
   }
   startClock();
+  if (isExam) startExamCountdown();
   if (revNeedFull) revFetchFull(S, revNeedFull);
+}
+
+/* ---------- 模拟考试倒计时：到点自动交卷 ----------
+   用「绝对截止时间」算剩余，切到别的页面 / 锁屏再回来时间照样走，
+   跟练习里的「本题用时」是两套计时：那个算学习时长，这个算考试剩余。 */
+let EXAM_TIMER = null;
+function startExamCountdown() {
+  if (EXAM_TIMER) { clearInterval(EXAM_TIMER); EXAM_TIMER = null; }
+  const S = state.session;
+  if (!S || S.mode !== 'exam' || !S.examDeadline || S.submitted) return;
+  const tick = () => {
+    if (state.session !== S || S.submitted) { clearInterval(EXAM_TIMER); EXAM_TIMER = null; return; }
+    const el = document.getElementById('exam-left');
+    if (!el) { clearInterval(EXAM_TIMER); EXAM_TIMER = null; return; }   // 已经不在答题页：停掉，回来再续
+    const left = Math.max(0, S.examDeadline - Date.now());
+    el.textContent = fmt(Math.floor(left / 1000));
+    el.parentElement.classList.toggle('low', left <= 5 * 60000);
+    if (left <= 0) {
+      clearInterval(EXAM_TIMER); EXAM_TIMER = null;
+      deferredSubmit(true);            // 时间到：直接交卷（未答按答错计）
+    }
+  };
+  tick();
+  EXAM_TIMER = setInterval(tick, 1000);
+}
+function stopExamCountdown() {
+  if (EXAM_TIMER) { clearInterval(EXAM_TIMER); EXAM_TIMER = null; }
 }
 
 /* 复习跳回一道已展开解析的题：本地没有完整卡片（刷新过 / 快照里不存解析）就补取一次再渲染。
@@ -2385,13 +2435,22 @@ async function deferredSubmit(force) {
   const cur = S.queue[S.idx];
   if (cur) S.spent[cur.id] = Math.max(S.spent[cur.id] || 0, qElapsed(S));
   S.submitted = true;
+  stopExamCountdown();
   captureInk();                       // 交卷即本组结束，笔迹随之清除
   loading('判分中…');
   try {
-    const fulls = await Promise.all(S.queue.map(c => S.fulls[c.id]
-      ? Promise.resolve(S.fulls[c.id])
-      : API('/api/question?id=' + c.id).then(d => d.card)));
-    S.queue.forEach((c, i) => { S.fulls[c.id] = fulls[i]; });
+    // 逐题解析要整份卡片。模考一次 130+ 题，不能一口气并发 130 个请求：
+    // 网关与线程池都吃不消（会出现个别题判分失败）。用 6 个并发的小池子慢慢拉。
+    const todo = S.queue.filter(c => !S.fulls[c.id]);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < todo.length) {
+        const c = todo[cursor++];
+        const d = await API('/api/question?id=' + c.id);
+        S.fulls[c.id] = d.card;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, todo.length) }, worker));
   } catch (e) { S.submitted = false; return fatal('判分失败，请检查网络后重试：' + e); }
   const results = S.queue.map(c => {
     const f = S.fulls[c.id], chosen = S.answers[c.id] || '';
@@ -2412,6 +2471,16 @@ async function deferredSubmit(force) {
   })), { finish: 1, total_ms: Math.round(allElapsed(S) || 0) });
   S.tally = { done: results.length, right: results.filter(r => r.right).length, wrong: results.filter(r => !r.right).length };
   S.report = { results, gradeFail: 0, submittedAt: new Date(), totalMs: allElapsed(S) };
+  // 模拟考试：再补一条模考历史（只记成绩，判分与复习计划已由报告页的自评负责，
+  // 这里不能重复写入记忆曲线）。放在后台发，失败不影响报告展示。
+  if (S.mode === 'exam') {
+    POST('/api/exam/submit', {
+      record_only: 1,
+      title: (S.examMeta && S.examMeta.title) || (S.cfg && S.cfg.title) || '模拟考试',
+      total: results.length, correct: S.tally.right,
+      duration: Math.round((allElapsed(S) || 0) / 1000),
+    }).catch(() => { });
+  }
   clearSession();
   clearInkStore();
   clearUlStore();
@@ -2913,6 +2982,7 @@ async function dropCurrent() {
   if (S._dropping) return;
   const same = c.category || c.module || '同模块';
   const tip = '· 本题不再出现在任何练习里（新题 / 错题重练 / 复习到期都跳过）；\n'
+    + '· 若它已在复习计划里，会同时移出复习（历史作答记录保留）；\n'
     + `· 会补一道同类题（${same}），本组题数不变；\n`
     + '· 可在「真题浏览 → 已丢弃」中找到并恢复。';
   if (!confirm(`丢弃第 ${S.idx + 1} 题？\n\n${tip}`)) return;
@@ -2958,9 +3028,10 @@ async function dropCurrent() {
   S.phase = 'question'; S.chosen = null; S.full = null; S.graded = 0;
   renderCard();
   saveSession();
-  toast(card
+  const revTip = (r && r.was_review) ? ' · 已移出复习' : '';
+  toast((card
     ? `已丢弃，补了一道同类题${card.category ? '（' + card.category + '）' : ''}`
-    : '已丢弃 · 同类题暂时没有可补的');
+    : '已丢弃 · 同类题暂时没有可补的') + revTip);
 }
 
 /* 练习（非复习）自评后：把评分区换成「已记录 + 下一题」，答案解析笔记都留在页面上。
@@ -3120,7 +3191,7 @@ function stCurrentKind() {
   }
   if (stOnReportPage()) return 'analysis';                  // 交卷报告：在读解析
   if (ST_READ_ONLY_ROUTES.has(h)) return 'analysis';        // 看题/看解析的页面
-  if (h === '#/exam') return (state.exam && !state.exam.submitted) ? 'answer' : 'analysis';
+  if (h === '#/exam') return 'analysis';                     // 模考配置页：在读说明，不算做题
   if (S) {
     if (S.submitted) return 'analysis';                     // 交卷报告：在读解析
     if (isRev(S) && S.phase !== 'answer') return 'review';
@@ -3434,18 +3505,24 @@ function renderReport() {
     m.n++; if (r.right) m.right++; m.ms += r.ms;
   });
   const cfg = S.cfg || {};
-  const scope = [cfg.module, cfg.category].filter(Boolean).join(' / ') || '全部模块';
+  const isExam = S.mode === 'exam';
+  const scope = isExam
+    ? ((S.examMeta && S.examMeta.mode === 'paper') ? '整卷真题' : '按规则混合出题')
+    : ([cfg.module, cfg.category].filter(Boolean).join(' / ') || '全部模块');
+  const backHref = isExam ? '#/exam' : '#/study';
   app.innerHTML = `
   <div class="report">
     <div class="rp-top">
-      <a class="btn sm ghost" href="#/study">← 返回练习</a>
-      <h1 style="margin:0">练习报告</h1><span></span>
+      <a class="btn sm ghost" href="${backHref}">← ${isExam ? '返回模考' : '返回练习'}</a>
+      <h1 style="margin:0">${isExam ? '模考报告' : '练习报告'}</h1><span></span>
     </div>
     <section class="card rp-hero">
       <span class="rp-acc ${acc >= 80 ? 'good' : acc >= 60 ? 'mid' : 'low'}">正确率 ${acc}%</span>
       ${gaugeSvg(right, total)}
       <dl class="rp-meta">
-        <div><dt>练习类型</dt><dd>${esc(MODE_LABEL[S.mode] || '练习')}（${esc(scope)}）· 先答后对</dd></div>
+        <div><dt>${isExam ? '试卷' : '练习类型'}</dt><dd>${isExam
+          ? `${esc((S.examMeta && S.examMeta.title) || '模拟考试')}（${esc(scope)}）`
+          : `${esc(MODE_LABEL[S.mode] || '练习')}（${esc(scope)}）· 先答后对`}</dd></div>
         <div><dt>交卷时间</dt><dd>${fmtStamp(R.submittedAt)}</dd></div>
       </dl>
     </section>
@@ -3575,9 +3652,8 @@ document.addEventListener('click', (e) => {
   const a = e.target && e.target.closest ? e.target.closest('a[href="#/"]') : null;
   if (!a) return;
   if ((location.hash || '#/').split('?')[0] !== '#/') return;   // hash 会变，交给路由
-  if (!state.session && !state.exam) return;                    // 已经在总览页，正常跳
+  if (!state.session) return;                                   // 已经在总览页，正常跳
   e.preventDefault();
-  state.exam = null;
   backToDashboard();
 });
 
@@ -3750,10 +3826,6 @@ document.addEventListener('keydown', (e) => {
       }
     }
   }
-  if (state.exam && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-    const E = state.exam; const dir = e.key === 'ArrowRight' ? 1 : -1;
-    examGoto(E.cur + dir);
-  }
 });
 
 /* ---------- browse ---------- */
@@ -3860,7 +3932,7 @@ async function viewBrowse(extra) {
     b.disabled = true;
     try {
       await POST('/api/discard', { id: +b.dataset.id, on: 0 });
-      toast('已恢复 · 会重新出现在练习里');
+      toast('已恢复 · 会重新回到抽题与复习计划');
       viewBrowse();
     } catch (e) { b.disabled = false; toast('恢复失败：' + (e.message || e)); }
   });
@@ -4211,147 +4283,150 @@ async function markDoubt(id, status, btn) {
 }
 
 /* ---------- exam ---------- */
-function viewExam() {
-  const cats = BOOT.categories;
-  app.innerHTML = `
-  <h1>模拟考试</h1><p class="sub">限定题量与时长，整卷作答，交卷即时判分并按记忆曲线记录</p>
-  <div class="card" style="max-width:640px">
-    <div class="filters">
-      <label class="fld">模块<select id="e-mod"><option value="">全部混合</option>
-        ${BOOT.modules.map(m => `<option value="${esc(m.module)}">${esc(m.module)}</option>`).join('')}</select></label>
-      <label class="fld">大类<select id="e-cat"><option value="">全部大类</option>
-        ${cats.map(c => `<option value="${esc(c.category)}">${esc(c.category)}</option>`).join('')}</select></label>
-      <label class="fld">题量<input id="e-n" type="number" value="10" min="5" max="60" style="width:90px"></label>
-      <label class="fld">时长(分钟)<input id="e-t" type="number" value="15" min="1" max="180" style="width:90px"></label>
-    </div>
-    <div class="row"><button class="btn big warn" id="e-go">▶ 开始模考</button></div>
-  </div>
-  <h2>历史记录</h2>
-  <div class="card" style="padding:0;overflow:auto" id="e-hist"><div class="loading">加载历史…</div></div>`;
-  const emod = document.getElementById('e-mod');
-  emod.onchange = () => {
-    const c = document.getElementById('e-cat'); const mv = emod.value;
-    c.innerHTML = '<option value="">全部大类</option>' + BOOT.categories.filter(x => !mv || x.module === mv)
-      .map(x => `<option value="${esc(x.category)}">${esc(x.category)}</option>`).join('');
+/* 模拟考试 = 国考 / 省考两种模式，且只有「先答后对」。
+   出题方式两种：按规则混合组卷（模块顺序与题量照真实行测卷）、直接做某一年整卷真题。
+   答题页完全复用练习页（startSession），所以画笔、划线、笔记、收藏、丢弃、答题卡、
+   交卷报告都在，不再维护第二套模考界面。 */
+const EXAM_KEY = 'kg_exam_choice';
+function examChoice() {
+  let o = {};
+  try { o = JSON.parse(localStorage.getItem(EXAM_KEY) || '{}') || {}; } catch (e) { o = {}; }
+  return {
+    type: o.type === 'shengkao' ? 'shengkao' : 'guokao',
+    sub: o.sub || '',
+    mode: o.mode === 'paper' ? 'paper' : 'mixed',
+    paper: o.paper || '',
   };
-  document.getElementById('e-go').onclick = () => startExam({
-    module: emod.value, category: document.getElementById('e-cat').value,
-    n: Math.max(5, Math.min(60, +document.getElementById('e-n').value || 10)),
-    minutes: Math.max(1, +document.getElementById('e-t').value || 15),
-  });
+}
+function saveExamChoice(o) { try { localStorage.setItem(EXAM_KEY, JSON.stringify(o)); } catch (e) { } }
+
+async function viewExam() {
+  loading('加载组卷规则…');
+  let conf;
+  try { conf = await API('/api/exam/config'); } catch (e) { return fatal(e); }
+  const rules = conf.rules || [];
+  const ch = examChoice();
+  const ruleOf = t => rules.find(x => x.id === t) || rules[0] || { subs: [] };
+  if (!ruleOf(ch.type).subs.some(s => s.id === ch.sub)) ch.sub = (ruleOf(ch.type).subs[0] || {}).id || '';
+  let papers = [];
+  let papersFor = '';
+
+  app.innerHTML = `
+  <h1>模拟考试</h1><p class="sub">国考 / 省考两种模式 · 固定「先答后对」，交卷才判分 · 答题界面与练习页完全一致</p>
+  <div class="card" id="e-cfg" style="max-width:700px"></div>
+  <h2>模考记录</h2>
+  <div class="card" style="padding:0;overflow:auto" id="e-hist"><div class="loading">加载历史…</div></div>`;
+
+  const subOf = () => (ruleOf(ch.type).subs.find(s => s.id === ch.sub) || ruleOf(ch.type).subs[0] || {});
+
+  function preview() {
+    if (ch.mode === 'paper') {
+      const p = papers.find(x => x.id === ch.paper);
+      return p
+        ? `整卷真题 · ${esc(p.name)} · 共 ${p.total} 题 · 限时 ${p.minutes} 分钟`
+        : '整卷真题 · 请选择一份试卷（题量与时长以卷子为准，通常 120 分钟）';
+    }
+    const s = subOf();
+    const seq = (s.modules || []).map(([m, n]) => `${esc(m)} ${n}`).join(' → ');
+    return `混合模拟 · 共 <b>${s.total || 0}</b> 题 · 限时 <b>${s.minutes || 120}</b> 分钟<br><span class="sub" style="margin:2px 0 0">模块顺序：${seq}</span>`;
+  }
+
+  function renderCfg() {
+    const box = document.getElementById('e-cfg'); if (!box) return;
+    const conf0 = ruleOf(ch.type);
+    const s = subOf();
+    const needPapers = ch.mode === 'paper';
+    let paperOpts = '';
+    if (needPapers) {
+      if (!papers.length) paperOpts = '<option value="">（加载中…）</option>';
+      else {
+        const byYear = {};
+        papers.forEach(p => { (byYear[p.year || '其他'] = byYear[p.year || '其他'] || []).push(p); });
+        paperOpts = '<option value="">请选择试卷</option>' + Object.keys(byYear).sort().reverse().map(y =>
+          `<optgroup label="${esc(y)} 年">${byYear[y].map(p =>
+            `<option value="${esc(p.id)}"${p.id === ch.paper ? ' selected' : ''}>${esc(p.name)}（${p.total} 题）</option>`).join('')}</optgroup>`).join('');
+      }
+    }
+    box.innerHTML = `
+    <div class="fld" style="margin-bottom:14px">考试模式
+      <div class="seg" id="e-type" role="radiogroup" aria-label="考试模式">
+        ${rules.map(r => `<button type="button" class="seg-btn ${r.id === ch.type ? 'on' : ''}" data-v="${r.id}" role="radio" aria-checked="${r.id === ch.type}">${esc(r.name)}</button>`).join('')}
+      </div>
+      <span class="sub" style="margin:4px 0 0">${ch.type === 'guokao' ? '国家公务员考试：副省级 135 题 / 地市级与行政执法 130 题，限时 120 分钟' : '省考：通用卷 120 题，限时 120 分钟（常识 20 / 言语 35 / 数量 10 / 判断 35 / 资料 20）'}</span>
+    </div>
+    ${conf0.subs.length > 1 ? `<div class="fld" style="margin-bottom:14px">卷别
+      <div class="seg" id="e-sub" role="radiogroup" aria-label="卷别">
+        ${conf0.subs.map(x => `<button type="button" class="seg-btn ${x.id === ch.sub ? 'on' : ''}" data-v="${x.id}" role="radio" aria-checked="${x.id === ch.sub}">${esc(x.name)}</button>`).join('')}
+      </div></div>` : ''}
+    <div class="fld" style="margin-bottom:14px">出题方式
+      <div class="seg" id="e-mode" role="radiogroup" aria-label="出题方式">
+        <button type="button" class="seg-btn ${ch.mode === 'mixed' ? 'on' : ''}" data-v="mixed" role="radio" aria-checked="${ch.mode === 'mixed'}">混合模拟（按规则组卷）</button>
+        <button type="button" class="seg-btn ${ch.mode === 'paper' ? 'on' : ''}" data-v="paper" role="radio" aria-checked="${ch.mode === 'paper'}">整卷真题（某一年）</button>
+      </div>
+    </div>
+    ${needPapers ? `<label class="fld" style="margin-bottom:14px">选择试卷
+      <select id="e-paper" style="width:100%">${paperOpts}</select></label>` : ''}
+    <div class="askmodel" style="margin-bottom:14px">📋 ${preview()}</div>
+    <div class="row">
+      <button class="btn big ok" id="e-go">▶ 开始模考</button>
+      <span class="sub" style="margin:0">作答中可随时用答题卡跳题，交卷后逐题看解析并自评记忆强度</span>
+    </div>`;
+
+    box.querySelectorAll('#e-type .seg-btn').forEach(b => b.onclick = () => {
+      ch.type = b.dataset.v; ch.sub = ''; ch.paper = '';
+      papers = []; papersFor = '';           // 换了国考/省考：整卷清单要重新拉
+      if (!ruleOf(ch.type).subs.some(x => x.id === ch.sub)) ch.sub = (ruleOf(ch.type).subs[0] || {}).id || '';
+      saveExamChoice(ch); renderCfg();
+      if (ch.mode === 'paper') loadPapers();
+    });
+    box.querySelectorAll('#e-sub .seg-btn').forEach(b => b.onclick = () => {
+      ch.sub = b.dataset.v; saveExamChoice(ch); renderCfg();
+    });
+    box.querySelectorAll('#e-mode .seg-btn').forEach(b => b.onclick = async () => {
+      ch.mode = b.dataset.v; saveExamChoice(ch); renderCfg();
+      if (ch.mode === 'paper') loadPapers();
+    });
+    const sel = document.getElementById('e-paper');
+    if (sel) sel.onchange = () => { ch.paper = sel.value; saveExamChoice(ch); renderCfg(); };
+    document.getElementById('e-go').onclick = () => beginExam(ch, subOf());
+  }
+
+  async function loadPapers() {
+    const box = document.getElementById('e-cfg'); if (!box) return;
+    if (papersFor === ch.type && papers.length) return;
+    try {
+      const d = await API('/api/exam/papers?type=' + encodeURIComponent(ch.type));
+      papers = d.rows || []; papersFor = ch.type;
+    } catch (e) { papers = []; }
+    if (document.getElementById('e-cfg')) renderCfg();
+  }
+
+  renderCfg();
+  if (ch.mode === 'paper') loadPapers();
   loadExamHistory();
 }
+
+function beginExam(ch, sub) {
+  if (ch.mode === 'paper' && !ch.paper) { toast('先选一份试卷'); return; }
+  saveExamChoice(ch);
+  startSession({
+    mode: 'exam', examType: ch.type, variant: ch.sub, paper: ch.mode === 'paper' ? ch.paper : '',
+    answerMode: 'deferred',
+    title: ch.mode === 'paper' ? (ch.paper || '整卷真题') : `${ch.type === 'guokao' ? '国考' : '省考'} · ${(sub && sub.name) || ''} 模拟`,
+  });
+}
+
 async function loadExamHistory() {
   const box = document.getElementById('e-hist'); if (!box) return;
   const d = await API('/api/exam/history');
   if (!d.rows.length) { box.innerHTML = '<div class="empty" style="padding:24px">还没有模考记录</div>'; return; }
-  box.innerHTML = `<table><thead><tr><th>时间</th><th>名称</th><th>题量</th><th>正确</th><th>得分</th><th>用时</th></tr></thead><tbody>
+  box.innerHTML = `<table><thead><tr><th>时间</th><th>试卷</th><th>题量</th><th>正确</th><th>得分</th><th>用时</th></tr></thead><tbody>
     ${d.rows.map(r => `<tr><td>${esc((r.ts || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(r.title)}</td>
       <td>${r.total}</td><td style="color:var(--ok)">${r.correct}</td>
       <td><b style="color:${r.score >= 60 ? 'var(--ok)' : 'var(--warn)'}">${r.score}</b></td>
       <td>${Math.floor((r.duration || 0) / 60)}分${(r.duration || 0) % 60}秒</td></tr>`).join('')}</tbody></table>`;
 }
-
-async function startExam(cfg) {
-  loading('组卷中…');
-  const p = new URLSearchParams(); p.set('mode', 'new'); p.set('size', cfg.n);
-  if (cfg.module) p.set('module', cfg.module);
-  if (cfg.category) p.set('category', cfg.category);
-  let res; try { res = await API('/api/next?' + p); } catch (e) { return fatal(e); }
-  if (!res.cards.length) { app.innerHTML = `<div class="empty"><div class="big">📭</div><h2>该范围没有可组的新题</h2>
-    <div class="row"><a class="btn" href="#/exam">返回</a></div></div>`; return; }
-  const reveal = await Promise.all(res.cards.map(c => API('/api/question?id=' + c.id).then(d => d.card)));
-  state.exam = {
-    items: reveal.map(c => ({ card: c, chosen: null })),
-    cur: 0, total: reveal.length,
-    deadline: Date.now() + cfg.minutes * 60 * 1000,
-    minutes: cfg.minutes, submitted: false, title: (cfg.module || '全模块') + ' 模考',
-  };
-  renderExam();
-  clearInterval(state.exam.timer);
-  state.exam.timer = setInterval(examTick, 1000);
-}
-
-function examTick() {
-  const E = state.exam; if (!E || E.submitted) return;
-  const remain = E.deadline - Date.now();
-  const el = document.getElementById('ex-time');
-  if (el) {
-    const s = Math.max(0, Math.floor(remain / 1000));
-    el.textContent = fmt(s); el.classList.toggle('low', s <= 60);
-  }
-  if (remain <= 0) { clearInterval(E.timer); examSubmit(true); }
-}
 function fmt(s) { const m = Math.floor(s / 60), r = s % 60; return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r; }
-
-function renderExam() {
-  const E = state.exam; if (!E) return;
-  const it = E.items[E.cur], c = it.card;
-  app.innerHTML = `
-  <div class="exam-timer"><div><b style="font-size:15px">模拟考试 · ${esc(E.title)}</b><div class="sub" style="margin:2px 0 0">第 ${E.cur + 1} / ${E.total} 题</div></div>
-    <div style="text-align:right"><div class="t" id="ex-time">--:--</div><div class="sub" style="margin:0">剩余时间</div></div></div>
-  <div class="exam-nav">${E.items.map((x, i) => `<button class="exam-dot ${x.chosen ? 'answered' : ''} ${i === E.cur ? 'cur' : ''}" onclick="examGoto(${i})">${i + 1}</button>`).join('')}</div>
-  ${c.material ? `<details open class="material-wrap"><summary style="cursor:pointer;color:var(--brand);margin-bottom:8px">📄 给定材料 <span class="m-hint">（疑点提示将在作答后显示）</span></summary><div class="material" style="max-height:340px">${stripCallouts(c.material)}</div></details>` : ''}
-  <div class="qhead"><span class="tag">${esc(c.module)}/${esc(c.category)}</span><span class="tag">${esc((c.kadian || '').split('/').pop().slice(0, 22))}</span></div>
-  <div class="stem exam-q">${c.stem || '<i>（题干为图片）</i>'}</div>
-  <div class="opts">${c.options.map(o => `<div class="opt ${it.chosen === o.key ? 'sel' : ''}" data-key="${o.key}">
-    <span class="k">${o.key}</span><span class="body">${o.html || esc(o.label)}</span></div>`).join('')}</div>
-  <div class="row" style="margin-top:20px;justify-content:space-between">
-    <button class="btn ghost" ${E.cur === 0 ? 'disabled' : ''} onclick="examGoto(${E.cur - 1})">← 上一题</button>
-    <div class="row">
-      ${E.cur < E.total - 1 ? `<button class="btn" onclick="examGoto(${E.cur + 1})">下一题 →</button>` : ''}
-      <button class="btn ok" onclick="examSubmit(false)">✅ 交卷</button>
-    </div>
-  </div>`;
-  examTick();
-  document.querySelectorAll('.opt').forEach(el => bindPick(el, () => { it.chosen = el.dataset.key; renderExam(); }));
-}
-function examGoto(i) {
-  const E = state.exam; if (!E || i < 0 || i >= E.total) return;
-  E.cur = i; renderExam();
-}
-
-async function examSubmit(auto) {
-  const E = state.exam; if (!E || E.submitted) return;
-  E.submitted = true; clearInterval(E.timer);
-  const used = Math.round((E.minutes * 60 * 1000 - Math.max(0, E.deadline - Date.now())) / 1000);
-  const items = E.items.map(x => ({ id: x.card.id, correct: !!(x.chosen && x.chosen === x.card.answer) }));
-  let res; try { res = await POST('/api/exam/submit', { title: E.title, duration: used, items }); } catch (e) { return fatal(e); }
-  const answered = E.items.filter(x => x.chosen).length;
-  app.innerHTML = `
-  <div class="exam-result card">
-    <div class="sub" style="margin-bottom:6px">${auto ? '⏰ 时间到，已自动交卷' : '🎉 交卷成功'}</div>
-    <div class="score" style="color:${res.score >= 60 ? 'var(--ok)' : 'var(--warn)'}">${res.score}</div>
-    <div class="sub">得分</div>
-    <div class="row" style="justify-content:center;margin:16px 0">
-      <span class="tag">共 ${res.total} 题</span><span class="tag review">答对 ${res.correct}</span>
-      <span class="tag">作答 ${answered}</span><span class="tag">用时 ${Math.floor(used / 60)}分${used % 60}秒</span>
-    </div>
-    <p class="sub">成绩已按「对→一般 / 错→忘记」写入记忆曲线，错题自动进错题本。</p>
-    <div class="row" style="justify-content:center">
-      <button class="btn" onclick="examReview()">逐题查看</button>
-      <a class="btn ok" href="#/exam">再来一卷</a>
-      <a class="btn ghost" href="#/wrongbook">看错题本</a>
-      <a class="btn ghost" href="#/">返回总览</a>
-    </div>
-  </div>
-  <div id="ex-review"></div>`;
-  refreshSide();
-}
-function examReview() {
-  const E = state.exam; const box = document.getElementById('ex-review');
-  box.innerHTML = `<h2>逐题对照</h2>` + E.items.map((x, i) => {
-    const c = x.card; const ok = x.chosen && x.chosen === c.answer;
-    return `<div class="card" style="margin-bottom:12px">
-      <div class="row" style="justify-content:space-between"><b>第 ${i + 1} 题</b>
-        <span class="tag ${ok ? 'review' : 'learning'}">${ok ? '✓ 正确' : (x.chosen ? '✗ 选' + x.chosen + '，应' + c.answer : '未作答，应' + c.answer)}</span></div>
-      <div class="stem" style="font-size:15px;margin:10px 0">${c.stem}</div>
-      <div class="opts">${c.options.map(o => `<div class="opt ${o.is_answer ? 'show-ans' : ''} ${x.chosen === o.key && !o.is_answer ? 'wrong' : ''}">
-        <span class="k">${o.key}</span><span class="body">${o.html || esc(o.label)}</span></div>`).join('')}</div>
-    </div>`;
-  }).join('');
-  box.scrollIntoView({ behavior: 'smooth' });
-}
 
 /* ---------- stats ---------- */
 /* ---------- 今日回溯：按组回看今天练过的每一道题 ---------- */
@@ -4946,6 +5021,31 @@ async function showAnnouncementIfNeeded() {
 
 async function initAdminSettings() {
   const root = document.getElementById('admin-users');
+  // 整卷导入：读文件 → 校验由服务端做 → 成功后就地显示新增/更新条数
+  const pickBtn = document.getElementById('admin-paper-pick');
+  const fileInput = document.getElementById('admin-paper-file');
+  if (pickBtn && fileInput) {
+    pickBtn.onclick = () => fileInput.click();
+    fileInput.onchange = async () => {
+      const f = fileInput.files && fileInput.files[0]; if (!f) return;
+      const tip = document.getElementById('admin-paper-tip');
+      const out = document.getElementById('admin-paper-result');
+      tip.textContent = '导入中…'; out.innerHTML = '';
+      let payload;
+      try { payload = JSON.parse(await f.text()); }
+      catch (e) { tip.textContent = ''; out.innerHTML = '<p class="sub" style="color:var(--bad)">JSON 解析失败：' + esc(String(e.message || e)) + '</p>'; return; }
+      try {
+        const r = await POST('/api/admin/paper/import', payload);
+        tip.textContent = '';
+        out.innerHTML = `<p class="sub" style="margin:0">✅ 已导入 <b>${esc(r.paper)}</b>：共 ${r.total} 题（新增 ${r.inserted} · 复用 ${r.updated}），可在「模拟考试 → 整卷真题」里选到。</p>`;
+        toast('试卷导入完成');
+      } catch (e) {
+        tip.textContent = '';
+        out.innerHTML = '<p class="sub" style="color:var(--bad)">导入失败：' + esc(String(e.message || e)) + '</p>';
+      }
+      fileInput.value = '';
+    };
+  }
   const renderUsers = async () => {
     const d = await API('/api/admin/users');
     root.innerHTML = `<div style="overflow:auto"><table class="tbl"><thead><tr><th>名称</th><th>用户名</th><th>角色</th><th>复习记录</th><th>账号 ID</th><th>操作</th></tr></thead><tbody>${(d.users || []).map(u => `<tr data-uid="${esc(u.id)}"><td><input class="au-name" value="${esc(u.name)}"></td><td><input class="au-username" value="${esc(u.username)}"></td><td>${u.role === 'admin' ? '管理员（唯一）' : '普通账号'}</td><td>${u.reviews || 0}</td><td><code>${esc(u.id)}</code></td><td><input class="au-password" type="password" placeholder="新密码（留空不改）" autocomplete="new-password"><button class="btn sm au-save">保存</button> ${u.role === 'admin' ? '' : '<button class="btn danger sm au-delete">删除</button>'}</td></tr>`).join('')}</tbody></table></div>`;
@@ -5162,6 +5262,16 @@ async function viewSettings() {
       <span class="sub" id="admin-backup-tip" style="margin:0"></span>
     </div>
     <div id="admin-backup-list" style="margin-top:12px">加载中…</div>
+  </div>
+  <div class="card" style="max-width:900px;margin-top:16px">
+    <h2 style="margin-top:0">管理员：导入整卷试卷</h2>
+    <p class="sub" style="margin:0 0 12px">上传一份试卷 JSON（含 paper 与 items），题目写入题库、卷序写入 <code>paper_items</code>，之后「模拟考试 → 整卷真题」就能直接选到这份卷。重复导入同一份卷子不会产生重复题（按题干认领已有题目）。格式见仓库根目录 <code>docs/试卷导入格式.md</code>。</p>
+    <div class="row" style="gap:12px;align-items:center;flex-wrap:wrap">
+      <button class="btn ok" id="admin-paper-pick">选择 JSON 文件</button>
+      <input type="file" id="admin-paper-file" accept=".json,application/json" style="display:none">
+      <span class="sub" id="admin-paper-tip" style="margin:0"></span>
+    </div>
+    <div id="admin-paper-result" style="margin-top:10px"></div>
   </div>` : ''}
   <div id="announcement-root"></div>
   <div class="card" style="max-width:640px;margin-top:16px">
