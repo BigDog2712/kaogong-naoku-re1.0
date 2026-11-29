@@ -87,6 +87,10 @@ def _norm_options(options):
         elif isinstance(o, dict):
             key = str(o.get("key") or o.get("k") or chr(65 + i)).strip().upper()[:2]
             label = o.get("label") if o.get("label") is not None else (o.get("html") or o.get("text") or "")
+            # 纯图片选项（数量关系的分数、资料分析的饼图）label 是空的，只留 html；
+            # 直接 continue 会把这些题判成「选项少于 2 个」，所以退回用 html 兜底。
+            if not str(label or "").strip():
+                label = o.get("html") or o.get("text") or ""
         else:
             continue
         label = str(label or "").strip()
@@ -188,15 +192,50 @@ def _next_qid(con, taken, prefix=""):
         return q
 
 
-def import_paper(con, payload, dry=False, prefix=""):
+def import_paper(con, payload, dry=False, prefix="", link_only=False):
     """把一份试卷写进题库（幂等）。
 
     con 已经能访问 questions / papers 表；服务端走 ATTACH 时 prefix='qdb'。
+    link_only=True 只写 papers/paper_items（整卷清单），完全不碰 questions ——
+    题库里已经有这些题（往往是挂了别的卷名、带人工配图）时必须用这个模式，
+    否则会把 img_refs/path/材料图 这些没在导入 JSON 里的列刷成空值。
     返回 {paper, exam_type, inserted, updated, total, qids}。
     """
     meta, items = normalize_payload(payload)
     _ensure_tables(con, prefix)
     t = (prefix + ".") if prefix else ""
+
+    if link_only:
+        qids, missing = [], []
+        for it in items:
+            qid = str(it.pop("qid", "") or "").strip()
+            if not qid and it.get("stem"):
+                row = con.execute("SELECT qid FROM %squestions WHERE stem=?" % t,
+                                  (it["stem"],)).fetchone()
+                qid = str(row[0]) if row else ""
+            if not qid or not con.execute("SELECT 1 FROM %squestions WHERE qid=?" % t,
+                                          (qid,)).fetchone():
+                missing.append(it["pos"])
+            qids.append(qid)
+        if missing:
+            raise ValueError("link-only 模式下这些题在题库里找不到，无法只建清单：%r" % missing[:20])
+        if not dry:
+            now = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+            con.execute("""INSERT INTO %spapers(id,name,exam_type,year,region,minutes,total,source,created)
+                           VALUES(?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(id) DO UPDATE SET
+                             exam_type=excluded.exam_type, year=excluded.year, region=excluded.region,
+                             minutes=excluded.minutes, total=excluded.total""" % t,
+                        (meta["id"], meta["name"], meta["exam_type"], meta["year"],
+                         meta["region"], meta["minutes"], len(items), "import", now))
+            con.execute("DELETE FROM %spaper_items WHERE paper_id=?" % t, (meta["id"],))
+            for it, qid in zip(items, qids):
+                con.execute("""INSERT OR REPLACE INTO %spaper_items(paper_id,qid,pos,module,category)
+                               VALUES(?,?,?,?,?)""" % t,
+                            (meta["id"], qid, it["pos"], it["module"], it["category"]))
+            con.commit()
+        return {"paper": meta["name"], "exam_type": meta["exam_type"], "inserted": 0,
+                "updated": 0, "total": len(items), "qids": qids, "link_only": True}
 
     # 认领已有题目：同题干（归一化）优先，其次 payload 里显式给的 qid
     have = {}
@@ -252,16 +291,22 @@ def main():
     ap.add_argument("--file", required=True, help="试卷 JSON 文件（UTF-8）")
     ap.add_argument("--db", default=os.path.join(HERE, "kaogong.db"), help="题库 sqlite 文件")
     ap.add_argument("--dry", action="store_true", help="只校验，不写库")
+    ap.add_argument("--link-only", action="store_true",
+                    help="只建整卷清单（papers/paper_items），不改动题目本身")
     a = ap.parse_args()
     with open(a.file, encoding="utf-8") as f:
         payload = json.load(f)
     con = sqlite3.connect(a.db)
     try:
-        r = import_paper(con, payload, dry=a.dry)
+        r = import_paper(con, payload, dry=a.dry, link_only=a.link_only)
     finally:
         con.close()
     print("试卷：%s（%s，%d 题）" % (r["paper"], r["exam_type"], r["total"]))
-    print("新增 %d 题 · 更新 %d 题%s" % (r["inserted"], r["updated"], "（dry-run，未写库）" if a.dry else ""))
+    if r.get("link_only"):
+        print("整卷清单：%d 题已挂到本卷%s" % (r["total"], "（dry-run，未写库）" if a.dry else ""))
+    else:
+        print("新增 %d 题 · 更新 %d 题%s" % (r["inserted"], r["updated"],
+              "（dry-run，未写库）" if a.dry else ""))
     return 0
 
 
