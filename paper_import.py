@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -59,10 +60,15 @@ PAPER_IDX = "CREATE INDEX IF NOT EXISTS {p}idx_paper_items ON paper_items(paper_
 
 
 def _norm_stem(s):
-    """题干归一化：去标签、去空白、去下划线占位，只留可比较的文字。"""
+    """题干归一化：去标签、统一全/半角、去空白与标点，只留可比较的文字。
+
+    PDF 拆出来的题干和题库原题常差在空格、全角逗号、句号上；只去空白不够，
+    会把同一道题认成两道，整卷导入就出现重复。数字与字母原样保留。
+    """
     s = re.sub(r"<[^>]+>", "", s or "")
+    s = unicodedata.normalize("NFKC", s)
     s = s.replace("　", " ").replace("______", "").replace("____", "")
-    return re.sub(r"\s+", "", s)
+    return re.sub(r"[^\w]+", "", s)
 
 
 def exam_type_of(name, region=""):
@@ -87,7 +93,7 @@ def _norm_options(options):
         elif isinstance(o, dict):
             key = str(o.get("key") or o.get("k") or chr(65 + i)).strip().upper()[:2]
             label = o.get("label") if o.get("label") is not None else (o.get("html") or o.get("text") or "")
-            # 纯图片选项（数量关系的分数、资料分析的饼图）label 是空的，只留 html；
+            # 纯图片选项（数量关系的分数、资料分析的百分数、图推的图形）label 是空的，只留 html；
             # 直接 continue 会把这些题判成「选项少于 2 个」，所以退回用 html 兜底。
             if not str(label or "").strip():
                 label = o.get("html") or o.get("text") or ""
@@ -96,7 +102,12 @@ def _norm_options(options):
         label = str(label or "").strip()
         if not label:
             continue
-        out.append({"key": key, "label": label, "html": label, "is_answer": False})
+        # 选项本身是图（label 只有「[图]」这种占位）时，必须把 <img> 的 html 留下来，
+        # 否则前端只剩两个字的「[图]」，图片选项就丢了。
+        html = str(o.get("html") or o.get("text") or "") if isinstance(o, dict) else ""
+        if "<img" not in html:
+            html = label
+        out.append({"key": key, "label": label, "html": html, "is_answer": False})
     out.sort(key=lambda x: x["key"])
     return out
 
@@ -144,6 +155,7 @@ def normalize_payload(payload):
             raise ValueError("第 %d 题缺少 module（模块）" % i)
         row = {k: raw.get(k) for k in Q_FIELDS if k in raw}
         row.update({
+            "qid": str(raw.get("qid") or "").strip(),
             "module": mod,
             "category": str(raw.get("category") or "").strip(),
             "kadian": str(raw.get("kadian") or "").strip(),
@@ -207,14 +219,22 @@ def import_paper(con, payload, dry=False, prefix="", link_only=False):
 
     if link_only:
         qids, missing = [], []
+        by_stem = None
         for it in items:
             qid = str(it.pop("qid", "") or "").strip()
-            if not qid and it.get("stem"):
-                row = con.execute("SELECT qid FROM %squestions WHERE stem=?" % t,
-                                  (it["stem"],)).fetchone()
-                qid = str(row[0]) if row else ""
-            if not qid or not con.execute("SELECT 1 FROM %squestions WHERE qid=?" % t,
-                                          (qid,)).fetchone():
+            exists = bool(qid) and bool(con.execute(
+                "SELECT 1 FROM %squestions WHERE qid=?" % t, (qid,)).fetchone())
+            if not exists and it.get("stem"):
+                # 关联引入要认「同一道题」而不是「同一个 qid」：PDF 拆出来的题干常带
+                # 空格/标点差异，按归一化题干匹配才能复用原题、不产生重复。
+                if by_stem is None:
+                    by_stem = {}
+                    for row_qid, row_stem in con.execute("SELECT qid, stem FROM %squestions" % t):
+                        key = _norm_stem(row_stem)
+                        if key and key not in by_stem:
+                            by_stem[key] = str(row_qid)
+                qid = by_stem.get(_norm_stem(it["stem"]), "")
+            if not qid:
                 missing.append(it["pos"])
             qids.append(qid)
         if missing:
@@ -249,10 +269,24 @@ def import_paper(con, payload, dry=False, prefix="", link_only=False):
     ins, upd, qids = 0, 0, []
     for it in items:
         qid = str(it.pop("qid", "") or "").strip()
+        # 显式给的 qid：库里没有就插入（整卷新题必须走这条，不能按题干认领——
+        # 「把下面六个图形分为两类」这类图推题干是同一句话，认领会把整组并成一条）；
+        # 库里已有才算更新。
+        exists = bool(qid) and bool(con.execute(
+            "SELECT 1 FROM %squestions WHERE qid=?" % t, (qid,)).fetchone())
         if not qid:
             qid = have.get(_norm_stem(it["stem"])) or ""
+            exists = bool(qid)
         if not qid:
             qid = _next_qid(con, taken, prefix)
+            taken.add(qid)
+            ins += 1
+            cols = ["qid"] + list(Q_FIELDS)
+            vals = [qid] + [it.get(k) for k in Q_FIELDS]
+            if not dry:
+                con.execute("INSERT INTO %squestions(%s) VALUES(%s)"
+                            % (t, ",".join(cols), ",".join("?" * len(cols))), vals)
+        elif not exists:
             taken.add(qid)
             ins += 1
             cols = ["qid"] + list(Q_FIELDS)

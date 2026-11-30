@@ -947,8 +947,66 @@ def _chunks(seq, n=400):
         yield seq[i:i + n]
 
 
+def _qbank_custom_rows():
+    """页面里导入的题库（存在 users.db，跟着备份走）。
+
+    uid 为空＝全体共享；有值＝个人题库，bank_id 里带 `<uid>:` 前缀保证全局唯一。
+    """
+    try:
+        rows = q_all("SELECT bank_id, IFNULL(uid,'') uid, payload FROM qbank_custom ORDER BY created")
+    except Exception as e:
+        print("[qbank] 读取导入题库失败:", e)
+        return []
+    out = []
+    for r in rows:
+        try:
+            payload = json.loads(r["payload"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            out.append({"id": str(r["bank_id"]), "owner": str(r["uid"] or ""), "payload": payload})
+    return out
+
+
+def _qbank_meta_map():
+    try:
+        return {str(r["bank_id"]): r for r in q_all("SELECT bank_id, name, intro FROM qbank_meta")}
+    except Exception:
+        return {}
+
+
+def _norm_bank(raw):
+    """把一份题库定义整理成内部结构；没有可用题集就返回 None。"""
+    groups, total = [], 0
+    for g in raw.get("groups") or []:
+        items = [{"qid": str(x.get("qid") or ""), "no": int(x.get("no") or 0)}
+                 for x in (g.get("items") or []) if str(x.get("qid") or "").strip()]
+        if not items:
+            continue
+        for x in items:
+            x["group"] = g.get("key") or ""
+        groups.append({"key": g.get("key") or "", "n": len(items), "items": items})
+        total += len(items)
+    if not groups:
+        return None
+    bid = str(raw.get("id") or "").strip()
+    if not bid:
+        return None
+    return {"id": bid, "name": str(raw.get("name") or bid)[:60],
+            "book": str(raw.get("book") or "")[:200],
+            "group_label": str(raw.get("group_label") or "题集")[:20],
+            "intro": str(raw.get("intro") or "")[:600],
+            # owner 为空＝全体共享（qbanks.json 的构建产物、管理员建的公共题库）；
+            # 有值＝该账号自己建的个性化题库，别人看不到。
+            "owner": str(raw.get("owner") or ""),
+            "total": total, "groups": groups}
+
+
 def load_qbanks():
-    """读 qbanks.json；题库里已经不存在的题自动剔除（重新合并题库后不会点开 404）。"""
+    """读 qbanks.json + 页面导入的题库；再套上库里的改名与简介。
+
+    题库里已经不存在的题自动剔除（重新合并题库后不会点开 404）。
+    """
     global _QBANKS
     banks = []
     try:
@@ -959,23 +1017,47 @@ def load_qbanks():
     except Exception as e:
         print("[qbank] qbanks.json 读取失败，按无导入题库运行:", e)
         raw = {"banks": []}
-    for b in raw.get("banks") or []:
-        groups, total, order = [], 0, {}
-        for g in b.get("groups") or []:
-            items = [{"qid": str(x.get("qid") or ""), "no": int(x.get("no") or 0)}
-                     for x in (g.get("items") or []) if str(x.get("qid") or "").strip()]
-            if not items:
-                continue
-            for x in items:
-                x["group"] = g.get("key") or ""
-            groups.append({"key": g.get("key") or "", "n": len(items), "items": items})
-            total += len(items)
-        if not groups:
+    seen = set()
+    custom = []
+    for row in _qbank_custom_rows():
+        payload = dict(row["payload"])
+        payload["id"] = row["id"]          # 内部唯一键（个人题库带 uid 前缀），不信任 payload 里的 id
+        payload["owner"] = row["owner"]
+        custom.append(payload)
+    for b in list(raw.get("banks") or []) + custom:
+        bank = _norm_bank(b)
+        if not bank or bank["id"] in seen:
             continue
-        bank = {"id": str(b.get("id") or ""), "name": b.get("name") or b.get("id") or "导入题库",
-                "book": b.get("book") or "", "group_label": b.get("group_label") or "题集",
-                "total": total, "groups": groups}
+        seen.add(bank["id"])
         banks.append(bank)
+    # 题库换过（合并/裁剪）时，qbanks.json 里可能留着已经不存在的 qid。
+    # 这里统一剔掉，否则题库页会点开 404，「整库忽略」也会带上一堆幽灵题。
+    all_qids = [x["qid"] for bank in banks for g in bank["groups"] for x in g["items"]]
+    existing = set()
+    try:
+        for ch in _chunks(all_qids, 400):
+            existing |= {str(r["qid"]) for r in q_all(
+                "SELECT qid FROM qdb.questions WHERE qid IN (%s)" % ",".join("?" * len(ch)), tuple(ch))}
+    except Exception:
+        existing = set(all_qids)
+    pruned = []
+    for bank in banks:
+        groups = []
+        for g in bank["groups"]:
+            items = [x for x in g["items"] if x["qid"] in existing]
+            if items:
+                groups.append({"key": g["key"], "n": len(items), "items": items})
+        if groups:
+            bank["groups"] = groups
+            bank["total"] = sum(g["n"] for g in groups)
+            pruned.append(bank)
+    banks = pruned
+    meta = _qbank_meta_map()
+    for bank in banks:
+        saved = meta.get(bank["id"]) or {}
+        if str(saved.get("name") or "").strip():
+            bank["name"] = str(saved["name"])[:60]
+        bank["intro"] = str(saved.get("intro") or bank.get("intro") or "")[:600]
     _QBANKS = banks
     _QBANK_BY_ID.clear()
     _QBANK_OF_QID.clear()
@@ -998,12 +1080,52 @@ def load_qbanks():
     return banks
 
 
-def qbanks_meta():
+def bank_visible(bank, uid=None, admin=False):
+    """共享题库对所有人可见；个人题库只对自己的所有者（与管理员）可见。"""
+    if not bank:
+        return False
+    owner = bank.get("owner") or ""
+    return not owner or owner == uid or admin
+
+
+def visible_banks(uid=None, admin=False):
+    return [b for b in (_QBANKS or []) if bank_visible(b, uid, admin)]
+
+
+def qbanks_meta(uid=None, admin=False):
     """给前端的题库清单（不含成员 qid，避免每次登录拖 40KB）。"""
     return [{"id": b["id"], "name": b["name"], "book": b["book"], "total": b["total"],
+             "intro": b.get("intro") or "",
              "group_label": b["group_label"],
+             "mine": bool(b.get("owner")),
              "groups": [{"key": g["key"], "n": g["n"]} for g in b["groups"]]}
-            for b in (_QBANKS or [])]
+            for b in visible_banks(uid, admin)]
+
+
+def ignored_qids(uid):
+    """这个账号设置为「不进入练习新题」的题目。"""
+    try:
+        return [str(r["qid"]) for r in q_all("SELECT qid FROM qbank_ignored WHERE uid=?", (uid,))]
+    except Exception:
+        return []
+
+
+def ignored_filter(uid, alias="q"):
+    """抽新题时排除「已忽略」的题。只作用于练习新题，复习与真题浏览不受影响。"""
+    ids = [x for x in ignored_qids(uid) if re.fullmatch(r"\d+", x)]
+    if not ids:
+        return ""
+    col = (alias + ".") if alias else ""
+    return " AND %sqid NOT IN (%s)" % (col, ",".join("'%s'" % x for x in ids))
+
+
+def paper_lock_filter(alias="q"):
+    """锁定试卷的题目不参与日常抽新题；整卷作答接口不使用此条件。"""
+    col = (alias + ".") if alias else ""
+    return (f" AND {col}qid NOT IN (SELECT i.qid FROM qdb.paper_items i "
+            "JOIN qdb.paper_locks l ON l.paper_id=i.paper_id WHERE l.locked=1) "
+            f"AND {col}qid NOT IN (SELECT ql.qid FROM qdb.questions ql "
+            "JOIN qdb.paper_locks l ON l.paper_id=ql.paper WHERE l.locked=1)")
 
 
 def bank_ids_of(bank):
@@ -1380,11 +1502,37 @@ def ensure_tables():
         CREATE TABLE IF NOT EXISTS qdb.paper_items(
             paper_id TEXT NOT NULL, qid TEXT NOT NULL, pos INTEGER DEFAULT 0,
             module TEXT, category TEXT, PRIMARY KEY(paper_id, qid));
+        CREATE TABLE IF NOT EXISTS qdb.paper_locks(
+            paper_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0, updated TEXT);
         """)
         db().execute("CREATE INDEX IF NOT EXISTS qdb.idx_paper_items ON paper_items(paper_id, pos)")
         db().commit()
     except Exception:
         pass
+    # ---------- 题库管理：改名/简介（全局）、忽略题目（按账号）、导入题库（全局） ----------
+    # qbank_meta 只存显示层覆盖：qbanks.json 是构建产物，重跑 build_qbanks.py 会覆盖它，
+    # 所以「题库叫什么、页面写什么」必须落库，不能回写源文件。
+    # qbank_ignored 按账号记：这些题不再进入「练习新题」，但真题浏览与复习照旧。
+    db().executescript("""
+    CREATE TABLE IF NOT EXISTS qbank_meta(
+        bank_id TEXT PRIMARY KEY, name TEXT, intro TEXT, updated TEXT);
+    CREATE TABLE IF NOT EXISTS qbank_ignored(
+        uid TEXT NOT NULL, bank_id TEXT NOT NULL, qid TEXT NOT NULL,
+        ts TEXT, PRIMARY KEY(uid, qid));
+    CREATE TABLE IF NOT EXISTS qbank_custom(
+        bank_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created TEXT, uid TEXT);
+    """)
+    # 老库升级：qbank_custom 增加 uid（空＝全体共享，有值＝个人题库）
+    try:
+        cols = {str(r["name"]) for r in q_all("PRAGMA table_info(qbank_custom)")}
+        if "uid" not in cols:
+            db().execute("ALTER TABLE qbank_custom ADD COLUMN uid TEXT DEFAULT ''")
+            db().commit()
+            print("[qbank] qbank_custom 已补 uid 列（个人题库归属）")
+    except Exception as e:
+        print("[qbank] qbank_custom 升级失败:", e)
+    db().execute("CREATE INDEX IF NOT EXISTS idx_qbank_ignored ON qbank_ignored(uid, bank_id)")
+    db().commit()
     # ---------- 云端账号体系（与本地纯昵称账号并存，互不影响） ----------
     db().executescript("""
     CREATE TABLE IF NOT EXISTS cloud_accounts(
@@ -1473,14 +1621,11 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("本次更新：\n"
-                     "新增：模拟考试只分国考、省考两种模式，可按住国考或省考规则混合组卷，也可直接做某一年的整卷真题；"
-                     "答题界面与练习页完全一致（画笔、划线、笔记、收藏、丢弃、答题卡都在），固定「先答后对」，"
-                     "倒计时到点自动交卷，交卷后逐题看解析并自评记忆强度；\n"
-                     "新增：管理员可以在设置页按整卷导入试卷，导入后「整卷真题」里能直接选到这份卷，重复导入不会产生重复题；\n"
-                     "优化：丢弃已在复习计划里的题时，会同时把它移出复习，待复习数量随之减少；"
-                     "在「已丢弃」里恢复后按原进度回到复习，历史作答记录始终保留；\n"
-                     "修复：丢弃复习中的题后，「今日待复习」与复习计划里仍会统计这道题的问题。\n"
+APP_RELEASE_NOTES = ("优化：总览主卡片突出今日总复习时长，已学习、待复习贴右侧并同时显示今日与累计；\n"
+                     "优化：题库的锁定试卷管理并入全部题库，已锁定试卷在整卷作答左侧显示锁图标，点按即可加锁或解锁；\n"
+                     "优化：今日正确率、历史正确率与各模块正确率恒常显示，不再需要手动勾选；\n"
+                     "修复：总览卡片蒙版显示发灰发脏、内容超出时下半截缺背景的问题；模块进度改为名称、数量、进度三行；\n"
+                     "修复：今日目标按新题统计；每日复习上限改为每日复习目标，完成目标后仍可继续复习。\n"
                      "刷新页面即可生效。")
 
 
@@ -1576,6 +1721,80 @@ def get_user_setting(uid, key, default=None):
 def set_user_setting(uid, key, value):
     db().execute("INSERT OR REPLACE INTO user_settings(uid,key,value) VALUES(?,?,?)",
                  (uid, key, str(value)))
+
+WORKSPACE_IMAGE_LIMIT = 240_000  # Max decoded bytes per image.
+WORKSPACE_MODES = ("new", "answer", "study", "manual")
+WORKSPACE_RATIO = re.compile(r"^([1-9]|[1-3]\d|40):([1-9]|[1-3]\d|40)$")
+WORKSPACE_FIELDS = ("today", "today_module", "history", "history_module")
+WORKSPACE_MASK_DEFAULT = 78      # 卡片蒙版浓度（%）：越大背景图越淡、文字越清楚
+REVIEW_DAILY_LIMIT_DEFAULT = 40
+REVIEW_GRADE_INTERVALS_DEFAULT = dict(sm2.DEFAULT_GRADE_INTERVALS)
+
+
+def review_preferences(uid):
+    """个人复习设置：每日复习上限与四档首次间隔天数。"""
+    try:
+        daily_limit = int(get_user_setting(uid, "review_daily_limit", REVIEW_DAILY_LIMIT_DEFAULT))
+    except (TypeError, ValueError):
+        daily_limit = REVIEW_DAILY_LIMIT_DEFAULT
+    daily_limit = max(0, min(500, daily_limit))
+    try:
+        saved = json.loads(get_user_setting(uid, "review_grade_intervals", "{}") or "{}")
+    except (TypeError, ValueError):
+        saved = {}
+    intervals = dict(REVIEW_GRADE_INTERVALS_DEFAULT)
+    if isinstance(saved, dict):
+        for key in intervals:
+            try:
+                intervals[key] = max(1, min(365, int(saved.get(key, intervals[key]))))
+            except (TypeError, ValueError):
+                pass
+    return {"daily_limit": daily_limit, "intervals": intervals}
+
+
+def workspace_image(value):
+    if value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > WORKSPACE_IMAGE_LIMIT * 4 // 3 + 32:
+        raise ValueError("图片超出大小限制")
+    header, _, payload = value.partition(",")
+    signatures = {"data:image/png;base64": b"\x89PNG\r\n\x1a\n",
+                  "data:image/jpeg;base64": b"\xff\xd8\xff",
+                  "data:image/webp;base64": b"RIFF"}
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except ValueError:
+        raise ValueError("图片编码无效") from None
+    if (header not in signatures or not data.startswith(signatures[header])
+            or (header == "data:image/webp;base64" and data[8:12] != b"WEBP")):
+        raise ValueError("请选择 PNG、JPEG 或 WebP 图片")
+    if len(data) > WORKSPACE_IMAGE_LIMIT:
+        raise ValueError("图片超出大小限制")
+    return value
+
+
+def workspace_preferences(uid, day):
+    try:
+        saved = json.loads(get_user_setting(uid, "workspace", "{}"))
+    except (TypeError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    prefs = {**{"signature": "", "signature_image": "", "background": "", "mode": "new",
+                "card_ratio": "16:9", "card_fields": ["today", "history"],
+                "card_mask": WORKSPACE_MASK_DEFAULT}, **saved}
+    fields = [x for x in (prefs.get("card_fields") or []) if x in WORKSPACE_FIELDS]
+    mask = prefs.get("card_mask")
+    if type(mask) is not int or not 0 <= mask <= 100:
+        mask = WORKSPACE_MASK_DEFAULT
+    return {key: prefs[key] for key in ("signature", "signature_image", "background", "mode")} | {
+        "card_ratio": prefs.get("card_ratio") if WORKSPACE_RATIO.match(str(prefs.get("card_ratio") or ""))
+        else "16:9",
+        "card_fields": fields or ["today", "history"],
+        "card_mask": mask,
+        "day": day, "minutes": prefs.get("minutes") if prefs.get("day") == day else None,
+    }
+
 
 def resolve_qid(qid_int):
     r = q_one("SELECT qid FROM qdb.questions WHERE id=?", (qid_int,))
@@ -1831,8 +2050,8 @@ def _mod_order_sql(alias="q"):
 def exam_compose(uid, exam_type="guokao", sub_id="", paper=""):
     """组一份模拟卷：整卷优先（给了 paper 就按整卷出），否则按规则配额混合出题。
 
-    返回 (cards, meta)。丢弃的题一律剔除；混合出题优先抽还没做过的题，
-    某个模块题量不足时用已做过的题补齐，绝不因为「做完了」给一张缺模块的卷子。
+    返回 (cards, meta)。整卷严格按卷面清单出题，不受个人丢弃状态影响；
+    混合出题剔除已丢弃题并优先抽未做题，题量不足时再用已做题补齐。
     """
     conf, sub = exam_rule(exam_type, sub_id)
     paper = (paper or "").strip()
@@ -1840,21 +2059,20 @@ def exam_compose(uid, exam_type="guokao", sub_id="", paper=""):
         # 整卷：有导入清单就按 pos 出，没有就按模块顺序 + 题号近似还原
         items = []
         try:
-            items = q_all("""SELECT qid FROM qdb.paper_items WHERE paper_id=?""", (paper,))
+            items = q_all("""SELECT qid FROM qdb.paper_items WHERE paper_id=? ORDER BY pos""", (paper,))
         except Exception:
             items = []
-        dfil = discard_filter(uid, "")
         if items:
             seq = [str(r["qid"]) for r in items]
             rows = []
             for ch in _chunks(seq, 400):
                 rows += q_all("""SELECT * FROM qdb.questions
-                                 WHERE qid IN (%s)%s""" % (",".join("?" * len(ch)), dfil), tuple(ch))
+                                 WHERE qid IN (%s)""" % ",".join("?" * len(ch)), tuple(ch))
             order = {q: i for i, q in enumerate(seq)}
             rows.sort(key=lambda r: order.get(r["qid"], 99999))
         else:
-            rows = q_all(f"""SELECT * FROM qdb.questions WHERE paper=?{dfil}
-                             ORDER BY {_mod_order_sql('')}, id""", (paper,))
+            rows = q_all("""SELECT * FROM qdb.questions WHERE paper=?
+                             ORDER BY %s, id""" % _mod_order_sql(""), (paper,))
         meta = {"exam_type": exam_type, "mode": "paper", "paper": paper,
                 "title": paper, "minutes": int(sub.get("minutes") or 120),
                 "total": len(rows), "rule": None}
@@ -1909,7 +2127,8 @@ def exam_paper_list(exam_type="", keyword="", limit=300):
     imported = {}
     try:
         for r in q_all("""SELECT p.id, p.name, p.exam_type, p.year, p.total, p.minutes,
-                                 IFNULL(p.region,'') region
+                                 IFNULL(p.region,'') region,
+                                 (SELECT COUNT(*) FROM qdb.paper_items i WHERE i.paper_id=p.id) n_items
                             FROM qdb.papers p ORDER BY p.year DESC, p.name"""):
             imported[str(r["name"])] = r
     except Exception:
@@ -1928,6 +2147,8 @@ def exam_paper_list(exam_type="", keyword="", limit=300):
             "total": int((imp or {}).get("total") or r["n"] or 0),
             "minutes": int((imp or {}).get("minutes") or 120),
             "region": r["region"], "imported": bool(imp),
+            "items": int((imp or {}).get("n_items") or r["n"] or 0),
+            "complete": bool(imp) and int((imp or {}).get("n_items") or 0) >= int((imp or {}).get("total") or 0),
         })
     seen = {x["name"] for x in out}
     for name, r in imported.items():
@@ -1940,7 +2161,9 @@ def exam_paper_list(exam_type="", keyword="", limit=300):
             continue
         out.append({"id": r["id"], "name": name, "exam_type": t,
                     "year": str(r["year"] or ""), "total": int(r["total"] or 0),
-                    "minutes": int(r["minutes"] or 120), "region": r["region"], "imported": True})
+                    "minutes": int(r["minutes"] or 120), "region": r["region"], "imported": True,
+                    "items": int(r["n_items"] or 0),
+                    "complete": int(r["n_items"] or 0) >= int(r["total"] or 0)})
     out.sort(key=lambda x: (str(x["year"] or ""), x["name"]), reverse=True)
     return out[:max(1, int(limit or 300))]
 
@@ -2323,11 +2546,16 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(u.path)
         n = int(self.headers.get("Content-Length") or 0)
+        if path == "/api/workspace" and not 0 <= n <= 700_000:
+            self.close_connection = True
+            return self._send(413, {"error": "个性化设置请求过大"})
         raw = self.rfile.read(n) if n else b"{}"
         try:
             payload = json.loads(raw.decode("utf-8"))
         except Exception:
             payload = {}
+        if not isinstance(payload, dict):
+            return self._send(400, {"error": "请求必须是 JSON 对象"})
         if path in ("/ops/api/login", "/ops/api/logout"):
             return self.ops_post(path, payload)
         # 代看是只读的：任何写请求都不接受 as（URL 或 body 都不收）。
@@ -2351,6 +2579,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/import/mydata": self.api_import_mydata,
             "/api/goal": self.api_goal,
             "/api/pacing": self.api_pacing,
+            "/api/review/settings": self.api_review_settings,
             "/api/doubt": self.api_doubt,
             "/api/exam/submit": self.api_exam_submit,
             "/api/users/rename": self.api_users_rename,
@@ -2358,6 +2587,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/account/reset-practice": self.api_account_reset,
             "/api/study-time": self.api_study_time,
             "/api/prefs": self.api_prefs,
+            "/api/workspace": self.api_workspace,
             # 陪伴者（只读督导）
             "/api/live/ping": self.api_live_ping,
             "/api/teacher/register": self.api_teacher_register,
@@ -2383,6 +2613,12 @@ class Handler(BaseHTTPRequestHandler):
             "/api/admin/account/delete": self.api_admin_account_delete,
             "/api/admin/recalc-study": self.api_admin_recalc_study,
             "/api/admin/paper/import": self.api_admin_paper_import,
+            "/api/admin/paper/lock": self.api_admin_paper_lock,
+            "/api/qbanks/meta": self.api_qbanks_meta,
+            "/api/qbanks/ignore": self.api_qbanks_ignore,
+            "/api/qbanks/import": self.api_qbanks_import,
+            "/api/qbanks/delete": self.api_qbanks_delete,
+            "/api/qbanks/from-paper": self.api_qbanks_from_paper,
             "/api/backup/run": self.api_backup_run,
             "/api/backup/restore": self.api_backup_restore,
             "/api/backup/delete": self.api_backup_delete,
@@ -2490,7 +2726,8 @@ class Handler(BaseHTTPRequestHandler):
             mods = q_all("SELECT module, COUNT(*) n FROM qdb.questions GROUP BY module ORDER BY n DESC")
             cats = q_all("SELECT module, category, COUNT(*) n FROM qdb.questions GROUP BY module,category ORDER BY n DESC")
             total = q_one("SELECT COUNT(*) n FROM qdb.questions")["n"]
-            banks = qbanks_meta()
+            boot_uid = getattr(_VIEW, "uid", None) or auth_uid(g("token"))
+            banks = qbanks_meta(boot_uid, is_admin(boot_uid))
             banked = len(_QBANK_OF_QID)
             return self._send(200, {"total": total, "modules": mods, "categories": cats, "today": today(),
                                     "qbanks": banks, "banked": banked,
@@ -2822,6 +3059,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, data, m.group(1),
                               extra={"Cache-Control": "private, max-age=86400"})
 
+        if path == "/api/workspace":
+            uid = need_uid(g("token"))
+            return self._send(200, {"ok": True, "workspace": workspace_preferences(uid, today())})
+
         if path == "/api/prefs":
             # 本机偏好（主题、字号、答题模式、限时、题量、宽度、右键手势、已做缓存）随应用账号走，不再依赖 WorkBuddy 云账号
             uid = need_uid(g("token"))
@@ -2834,6 +3075,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = {}
             if not isinstance(data, dict):
                 data = {}
+            data.pop("navOrder", None)  # 旧备份中的入口顺序已停用，不再同步
             return self._send(200, {"ok": True, "prefs": data,
                                     "updated": get_user_setting(uid, "prefs_at", "")})
 
@@ -2849,6 +3091,24 @@ class Handler(BaseHTTPRequestHandler):
                             (uid, t))["n"]
             # 今日已练习 = 今日完成（已判分）的题数，与「今日回溯」里的已答题数同一口径
             studied_today = done_by_day(uid, t).get(t, 0)
+            # 今日新题 / 今日复习分开计数：总览的「今日目标」按新题口径（目标 120 题指新题），
+            # 「复习目标」只看复习组，两者互不侵占。口径与 done_by_day 一致：已判分、未丢弃。
+            new_today = q_one("""SELECT COUNT(*) n FROM practice_items it
+                                 JOIN practice_groups gp ON gp.gid=it.gid
+                                 WHERE gp.uid=? AND gp.mode='new' AND date(gp.started)=?
+                                   AND it.graded_at IS NOT NULL AND IFNULL(it.dropped,0)=0""",
+                              (uid, t))["n"]
+            review_today = q_one("""SELECT COUNT(*) n FROM practice_items it
+                                    JOIN practice_groups gp ON gp.gid=it.gid
+                                    WHERE gp.uid=? AND gp.mode='review' AND date(gp.started)=?
+                                      AND it.graded_at IS NOT NULL AND IFNULL(it.dropped,0)=0""",
+                                 (uid, t))["n"]
+            # 新题时长只统计纯新题组里已判分、未丢弃的逐题用时，日期与练习回溯一致。
+            next_day = (datetime.date.fromisoformat(t) + datetime.timedelta(days=1)).isoformat()
+            new_time = q_one("""SELECT COALESCE(SUM(it.ms), 0) ms
+                                FROM practice_groups gp JOIN practice_items it ON it.gid=gp.gid
+                                WHERE gp.uid=? AND gp.mode='new' AND gp.started>=? AND gp.started<?
+                                  AND it.graded_at IS NOT NULL AND IFNULL(it.dropped,0)=0""", (uid, t, next_day))
             # 学习时长：ms 是总时长，下面三段是它的拆解（做题 / 看解析 / 复习）
             st_today = q_one("""SELECT ms, IFNULL(answer_ms,0) answer_ms, IFNULL(analysis_ms,0) analysis_ms,
                                        IFNULL(review_ms,0) review_ms
@@ -2863,6 +3123,8 @@ class Handler(BaseHTTPRequestHandler):
                            "review": int((st_total or {}).get("r") or 0)}
             wrong_n = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0 AND {LIVE}",
                             (uid,))["n"]
+            # 累计复习题次：reviews 里每评一次算一次，用来和「今日待复习」配对展示
+            review_total = q_one("SELECT COUNT(*) n FROM reviews WHERE user_id=?", (uid,))["n"]
             fav_n = q_one("SELECT COUNT(*) n FROM favorites WHERE user_id=?", (uid,))["n"]
             by_mod = q_all(f"""SELECT q.module m, COUNT(*) total,
                               SUM(CASE WHEN s.qid IS NOT NULL AND {srs_live('s')} THEN 1 ELSE 0 END) learned
@@ -2877,17 +3139,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "new": due_new, "due_review": due_rev, "learned": learned,
                 "studied_today": studied_today, "by_module": by_mod,
+                "new_today": new_today, "review_today": review_today,
                 "due_by_module": due_by_mod, "mastery": buckets,
                 "wrong": wrong_n, "fav": fav_n, "discarded": dropped_n,
+                "ignored": q_one("SELECT COUNT(*) n FROM qbank_ignored WHERE uid=?", (uid,))["n"],
                 "today_ms": int((st_today or {}).get("ms") or 0),
+                "today_new_ms": int((new_time or {}).get("ms") or 0),
                 "total_ms": int((st_total or {}).get("s") or 0),
                 "today_parts": today_parts, "total_parts": total_parts,
+                "review_total": review_total,
                 "total": total_q,
             })
 
         if path == "/api/next":
             mode = g("mode", "mix")
-            size = max(1, min(60, _int(g("size"), 10)))
+            size_cap = 500 if g("mode", "mix") == "review" else 60
+            size = max(1, min(size_cap, _int(g("size"), 10)))
             uid = need_uid(g("token"))
             if mode == "exam":
                 # 模拟考试：整卷 / 按国考省考规则混合组卷。题量由规则决定，不受 size 上限约束。
@@ -2914,6 +3181,22 @@ class Handler(BaseHTTPRequestHandler):
                 cond += " AND q.year=?"
                 args.append(year)
             ref = g("ref")
+            # 题库范围：练习新题可以直接锁定某个导入题库（「在题库里答题」）
+            bank_scope = (g("bank") or "").strip()
+            bank_clause = ""
+            if bank_scope and bank_scope not in ("all", "builtin"):
+                if bank_scope not in _QBANK_BY_ID or not bank_visible(_QBANK_BY_ID.get(bank_scope),
+                                                                     uid, is_admin(uid)):
+                    return self._send(404, {"error": "没有这个题库"})
+                seq = [x for x in bank_ids_of(bank_scope) if re.fullmatch(r"\d+", x)]
+                if not seq:
+                    return self._send(200, {"mode": mode, "count": 0, "cards": []})
+                bank_clause = " AND q.qid IN (%s)" % ",".join("'%s'" % x for x in seq)
+            elif bank_scope == "builtin":
+                got = set(_QBANK_OF_QID)
+                if got:
+                    bank_clause = " AND q.qid NOT IN (%s)" % ",".join("'%s'" % x for x in got
+                                                                      if re.fullmatch(r"\d+", x))
             # 跨次去重：排除近期已练习过的 qid（由前端传入，取最近 500 个，仅作用于新题补充分支）
             # 取尾部而不是头部：前端发的是最近做过的题，排除它们才有意义（早先取头部等于排除最老的 500 道）
             excl = g("exclude", "")
@@ -2953,8 +3236,17 @@ class Handler(BaseHTTPRequestHandler):
                                 WHERE s.wrong>0{cond} ORDER BY s.wrong DESC, s.ease ASC LIMIT ?""",
                              (uid, *args, size))
             elif mode == "review":
-                # 今日题目今日不复习：今天已经复习过的题不再回到今天的复习池（避免刚做完又抽到同一题）
-                rows = q_all(f"""SELECT q.* {J}
+                # 2026-11-30：每日复习「目标」不再是硬上限 —— 达到目标后仍可继续复习，
+                # 因此这里不按 daily_limit 截断题量，目标只用于总览进度与提示文案。
+                # today() 使用本地日期，避免 UTC 跨日造成口径错位。
+                if g("timed") == "1":
+                    size = 500
+                # 0 仍是旧语义里的「暂停自动抽取」：返回空池，不抽题。
+                if review_preferences(uid)["daily_limit"] == 0:
+                    size = 0
+                rows = q_all(f"""SELECT q.*, s.status srs_status, s.interval srs_interval,
+                                        s.repetitions srs_repetitions, s.ease srs_ease, s.lapses srs_lapses
+                                {J}
                                 WHERE {srs_live('s')} AND s.due<=? AND IFNULL(date(s.last_review),'')<>?{cond}
                                 ORDER BY s.due ASC, s.ease ASC LIMIT ?""", (uid, today(), today(), *args, size))
             elif mode == "mix":
@@ -2968,15 +3260,28 @@ class Handler(BaseHTTPRequestHandler):
                                          s.due ASC, RANDOM() LIMIT ?""", (uid, today(), today(), *args, size))
                 if len(rows) < size:
                     fill = q_all(f"""SELECT q.* {J}
-                                    WHERE 1=1{cond} AND {NEW}{excl_clause} ORDER BY RANDOM() LIMIT ?""",
+                                    WHERE 1=1{cond} AND {NEW}{bank_clause}{ignored_filter(uid)}{paper_lock_filter()}{excl_clause} ORDER BY RANDOM() LIMIT ?""",
                                  (uid, *ea, size - len(rows)))
                     rows += fill
             else:  # new / study / exam
                 rows = q_all(f"""SELECT q.* {J}
-                                WHERE {NEW}{cond}{excl_clause} ORDER BY RANDOM() LIMIT ?""", (uid, *ea, size))
+                                WHERE {NEW}{cond}{bank_clause}{ignored_filter(uid)}{paper_lock_filter()}{excl_clause} ORDER BY RANDOM() LIMIT ?""", (uid, *ea, size))
             if rows:
                 ensure_srs_rows(uid, [r["qid"] for r in rows])   # 抽到的题补齐进度行（一次事务）
             cards = [clean_card(r, reveal=False) for r in rows]
+            if mode == "review":
+                pacing = get_user_setting(uid, "review_pacing", "std") or "std"
+                intervals = review_preferences(uid)["intervals"]
+                for card, row in zip(cards, rows):
+                    state = {
+                        "status": row["srs_status"], "interval": row["srs_interval"],
+                        "repetitions": row["srs_repetitions"], "ease": row["srs_ease"],
+                        "lapses": row["srs_lapses"],
+                    }
+                    card["review_intervals"] = {
+                        str(grade): sm2.grade_state(state, grade, pacing, intervals)["interval"]
+                        for grade in (1, 3, 4, 5)
+                    }
             # 笔记随卡带到答题页：做题时也能直接看到 / 编辑本题的笔记（与「完整标注」「看解析」同一份）
             if cards:
                 memo = {}
@@ -2988,7 +3293,16 @@ class Handler(BaseHTTPRequestHandler):
                     nt = memo.get(c["qid"])
                     c["note"] = nt["text"] if nt else ""
                     c["note_updated"] = nt["updated"] if nt else ""
-            return self._send(200, {"mode": mode, "count": len(rows), "cards": cards})
+            review_cfg = review_preferences(uid) if mode == "review" else None
+            completed_today = q_one("""SELECT COUNT(*) n FROM practice_items it
+                                      JOIN practice_groups gp ON gp.gid=it.gid
+                                      WHERE gp.uid=? AND gp.mode='review' AND date(gp.started)=?
+                                        AND it.graded_at IS NOT NULL AND IFNULL(it.dropped,0)=0""", (uid, today()))["n"] if mode == "review" else 0
+            review_remaining = max(0, review_cfg["daily_limit"] - completed_today) if review_cfg else None
+            return self._send(200, {"mode": mode, "count": len(rows), "cards": cards,
+                                    "review_settings": review_cfg,
+                                    "review_completed": completed_today,
+                                    "review_remaining": max(0, review_cfg["daily_limit"] - completed_today) if review_cfg else None})
 
         if path == "/api/question":
             uid = need_uid(g("token"))
@@ -3023,6 +3337,9 @@ class Handler(BaseHTTPRequestHandler):
                 a2.append(uid); b2.append(uid)
             elif only == "fav":
                 cond += " AND q.qid IN (SELECT qid FROM favorites WHERE user_id=?)"
+                a2.append(uid); b2.append(uid)
+            elif only == "ignored":
+                cond += " AND q.qid IN (SELECT qid FROM qbank_ignored WHERE uid=?)"
                 a2.append(uid); b2.append(uid)
             if region:
                 cond += " AND q.region=?"; a2.append(region); b2.append(region)
@@ -3278,6 +3595,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"first": _pack(first_rows, True),
                                     "review": _pack(review_rows)})
 
+        if path == "/api/accuracy/summary":
+            """总览卡片用的四个数：今日/历史 × 整体/各模块。
+
+            与 /api/accuracy/v2 同一口径：只认「每道题最早一次非复习作答」，
+            没选选项的不进分母，避免「看答案」被算成答错。
+            """
+            uid = need_uid(g("token"))
+            t = today()
+            rows = q_all("""
+                WITH cand AS (
+                    SELECT it.qid qid, substr(IFNULL(it.graded_at, gp.started), 1, 10) d,
+                           CASE WHEN UPPER(TRIM(it.choice)) = UPPER(TRIM(it.answer)) THEN 1 ELSE 0 END ok,
+                           ROW_NUMBER() OVER (PARTITION BY it.qid
+                                              ORDER BY IFNULL(it.graded_at, gp.started), it.gid) rn
+                      FROM practice_items it JOIN practice_groups gp ON gp.gid = it.gid
+                     WHERE gp.uid = ? AND it.graded_at IS NOT NULL
+                       AND IFNULL(it.dropped, 0) = 0 AND IFNULL(gp.mode, '') <> 'review'
+                       AND TRIM(IFNULL(it.choice, '')) <> '' AND TRIM(IFNULL(it.answer, '')) <> ''
+                )
+                SELECT c.d d, q.module m, c.ok ok
+                  FROM cand c JOIN qdb.questions q ON q.qid = c.qid
+                 WHERE c.rn = 1""", (uid,))
+
+            def pack(subset):
+                by_mod = {}
+                n = c = 0
+                for r in subset:
+                    ok = int(r["ok"] or 0)
+                    n += 1
+                    c += ok
+                    box = by_mod.setdefault(r["m"] or "未分类", [0, 0])
+                    box[0] += 1
+                    box[1] += ok
+                mods = [{"k": k, "n": v[0], "c": v[1],
+                         "acc": round(v[1] / v[0] * 100, 1) if v[0] else 0}
+                        for k, v in by_mod.items()]
+                mods.sort(key=lambda x: -x["n"])
+                return {"n": n, "c": c, "acc": round(c / n * 100, 1) if n else 0,
+                        "by_module": mods}
+
+            today_rows = [r for r in rows if (r["d"] or "")[:10] == t]
+            return self._send(200, {"date": t, "today": pack(today_rows),
+                                    "history": pack(rows)})
+
         if path == "/api/weak":
             uid = need_uid(g("token"))
             rows = q_all(f"""SELECT q.kadian kd, q.module m, q.category cat, COUNT(*) seen,
@@ -3352,7 +3713,59 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/exam/papers":
             # 整卷清单：可按国考 / 省考过滤，也可按卷名搜关键字（前端选年份用）
             need_uid(g("token"))
-            rows = exam_paper_list(g("type") or "", g("q") or "", _int(g("limit"), 300))
+            rows = exam_paper_list(g("type") or "", g("q") or "", _int(g("limit"), 1000))
+            locked = {str(r["paper_id"]): 1 for r in q_all("SELECT paper_id FROM qdb.paper_locks WHERE locked=1")}
+            for row in rows:
+                row["locked"] = bool(locked.get(str(row["id"])))
+            return self._send(200, {"rows": rows, "count": len(rows)})
+
+        if path == "/api/papers/locks":
+            need_uid(g("token"))
+            rows = q_all("SELECT paper_id FROM qdb.paper_locks WHERE locked=1")
+            return self._send(200, {"locked": [str(r["paper_id"]) for r in rows]})
+
+        if path == "/api/qbanks":
+
+            # 题库管理页：每个题库的总量、已忽略题数、按账号的忽略状态
+            uid = need_uid(g("token"))
+            counts = {str(r["bank_id"]): int(r["n"] or 0) for r in q_all(
+                "SELECT bank_id, COUNT(*) n FROM qbank_ignored WHERE uid=? GROUP BY bank_id", (uid,))}
+            banks = []
+            for b in visible_banks(uid, is_admin(uid)):
+                ignored = counts.get(b["id"], 0)
+                banks.append({"id": b["id"], "name": b["name"], "intro": b.get("intro") or "",
+                              "book": b.get("book") or "", "group_label": b["group_label"],
+                              "total": b["total"], "groups": [{"key": x["key"], "n": x["n"]}
+                                                              for x in b["groups"]],
+                              "mine": bool(b.get("owner")),
+                              "ignored": ignored, "off": bool(b["total"] and ignored >= b["total"])})
+            banked = len(_QBANK_OF_QID)
+            total = q_total()
+            return self._send(200, {
+                "banks": banks, "total": total,
+                "builtin": {"id": "builtin", "name": "全部题库", "total": max(0, total - banked),
+                            "ignored": counts.get("builtin", 0)},
+                "ignored_total": sum(counts.values())})
+
+        if path == "/api/qbanks/ignored":
+            # 已忽略题目：这些题不进「练习新题」，但正文、解析、复习都还在
+            uid = need_uid(g("token"))
+            bank = (g("bank") or "").strip()
+            size = max(1, min(300, _int(g("size"), 120)))
+            args = [uid]
+            sql = """SELECT i.qid, i.bank_id, i.ts, q.id qn, q.module, q.category, q.stem
+                       FROM qbank_ignored i LEFT JOIN qdb.questions q ON q.qid=i.qid
+                      WHERE i.uid=?"""
+            if bank:
+                sql += " AND i.bank_id=?"
+                args.append(bank)
+            sql += " ORDER BY i.ts DESC LIMIT ?"
+            args.append(size)
+            rows = q_all(sql, tuple(args))
+            for r in rows:
+                r["stem"] = plain_text(r["stem"], 90)
+                r["bank_name"] = (_QBANK_BY_ID.get(r["bank_id"]) or {}).get("name") \
+                    if r["bank_id"] not in ("", "builtin") else "内置真题库"
             return self._send(200, {"rows": rows, "count": len(rows)})
 
         # ---------- 账号 ----------
@@ -3577,7 +3990,8 @@ class Handler(BaseHTTPRequestHandler):
         before = st["interval"]
         prev = {k: st[k] for k in self._SRS_SNAP}
         pacing = get_user_setting(uid, "review_pacing", "std") or "std"
-        new = sm2.grade_state(st, grade, pacing)
+        review_cfg = review_preferences(uid)
+        new = sm2.grade_state(st, grade, pacing, review_cfg["intervals"])
         correct = 1 if grade >= 3 else 0
         wrong_now = (st["wrong"] or 0) + (0 if correct else 1)
         streak = st["wb_streak"] or 0
@@ -3845,29 +4259,49 @@ class Handler(BaseHTTPRequestHandler):
                                 "study_ms": group_ms, "qids": qids})
 
     def api_practice_abort(self, p):
-        """放弃本组：结束、不再继续，但已经作答的记录留在今日回溯里（标「已放弃」）。
+        """放弃本组：当作这组没发生过。
 
-        与「删除记录」的区别：放弃只停手，不抹掉已经做过的题——否则「今日已练习」会随着
-        放弃而倒退，看起来像白做了。想彻底清掉这条记录，用回溯里组头的「删除」。
+        口径（2026-11-30 用户确认）：放弃 = 删除记录，不保留作答信息。
+        已判分的题按评分前快照还原 srs，删掉本组写入的 review，题回到未作答状态，
+        下次仍然能被当作新题抽到；学习时长里这组占用的时间一并退回。
+        「中途离开」不走这里——那只是把组留在 open，回溯里还能继续。
         """
         uid = need_uid(p.get("token"))
         gid = (p.get("gid") or "").strip()[:40]
-        gp = q_one("SELECT gid, IFNULL(state,'open') state FROM practice_groups WHERE gid=? AND uid=?",
-                   (gid, uid))
+        gp = q_one("SELECT * FROM practice_groups WHERE gid=? AND uid=?", (gid, uid))
         if not gp:
             return self._send(404, {"error": "没有这组练习记录"})
-        if gp["state"] == "done":
-            return self._send(200, {"ok": True, "state": "done"})
-        ms = max(0, _int(p.get("total_ms"), 0))
+        if (gp["state"] or "open") == "done":
+            return self._send(409, {"error": "已交卷的练习请用「删除记录」处理"})
+        items = q_all("""SELECT qid, IFNULL(ms,0) ms, IFNULL(dropped,0) dropped,
+                                IFNULL(graded_at,'') graded_at
+                           FROM practice_items WHERE gid=?""", (gid,))
+        qids = [x["qid"] for x in items if x.get("qid")]
+        group_ms = sum(int(x["ms"] or 0) for x in items
+                       if not int(x["dropped"] or 0) and x["graded_at"])
+        is_review = (gp["mode"] == "review")
         with _LOCK:
-            if ms:
-                db().execute("""UPDATE practice_groups SET state='aborted', ended=?, total_ms=?
-                                WHERE gid=? AND uid=?""", (now(), ms, gid, uid))
-            else:
-                db().execute("""UPDATE practice_groups SET state='aborted', ended=?
-                                WHERE gid=? AND uid=?""", (now(), gid, uid))
+            undo_n = self._undo_group_grades(uid, gp, items)
+            db().execute("DELETE FROM practice_items WHERE gid=?", (gid,))
+            db().execute("DELETE FROM practice_groups WHERE gid=? AND uid=?", (gid, uid))
+            self._deduct_group_study(uid, (gp["started"] or "")[:10], group_ms, is_review)
+            if qids:
+                try:
+                    raw = get_user_setting(uid, "prefs")
+                    if raw:
+                        pf = json.loads(raw) or {}
+                        seen = [str(x) for x in (pf.get("seen") or [])]
+                        gone = set(qids)
+                        keep = [q for q in seen if q not in gone]
+                        if len(keep) != len(seen):
+                            pf["seen"] = keep
+                            set_user_setting(uid, "prefs", json.dumps(pf, ensure_ascii=False))
+                except Exception as e:
+                    print("[practice] 放弃时清理已做清单失败:", e)
             db().commit()
-        return self._send(200, {"ok": True, "state": "aborted", "gid": gid})
+        return self._send(200, {"ok": True, "state": "aborted", "gid": gid,
+                                "questions": len(qids), "undo_grades": undo_n,
+                                "study_ms": group_ms, "qids": qids})
 
     def api_practice_swap(self, p):
         """丢弃一题，当场补一道同类题（同模块 + 同大类），本组题数保持不变。
@@ -3906,7 +4340,7 @@ class Handler(BaseHTTPRequestHandler):
         excl_sql = (" AND q.qid NOT IN (%s)" % ",".join("?" * len(excl))) if excl else ""
         base_where = f"""q.qid NOT IN (SELECT qid FROM discarded WHERE uid=?)
                       AND q.qid NOT IN (SELECT qid FROM practice_items WHERE gid=?)
-                      AND q.qid<>?{excl_sql}"""
+                      AND q.qid<>?{paper_lock_filter('q')}{excl_sql}"""
 
         def pick(extra, extra_args):
             sql = f"""SELECT q.* FROM qdb.questions q
@@ -4161,6 +4595,24 @@ class Handler(BaseHTTPRequestHandler):
                                 "total": sum(n.values()),
                                 "exported_at": data.get("exported") or ""})
 
+    def api_review_settings(self, p):
+        uid = need_uid(p.get("token"))
+        raw_intervals = p.get("intervals") or {}
+        if not isinstance(raw_intervals, dict):
+            return self._send(400, {"error": "间隔设置格式不正确"})
+        try:
+            daily_limit = max(0, min(500, int(p.get("daily_limit", REVIEW_DAILY_LIMIT_DEFAULT))))
+            intervals = {key: max(1, min(365, int(raw_intervals.get(key, REVIEW_GRADE_INTERVALS_DEFAULT[key]))))
+                         for key in REVIEW_GRADE_INTERVALS_DEFAULT}
+        except (TypeError, ValueError, KeyError):
+            return self._send(400, {"error": "请输入有效的题量和间隔天数"})
+        with _LOCK:
+            set_user_setting(uid, "review_daily_limit", daily_limit)
+            set_user_setting(uid, "review_grade_intervals", json.dumps(intervals, ensure_ascii=False))
+            db().commit()
+        return self._send(200, {"ok": True, "review_settings": {"daily_limit": daily_limit,
+                                                                    "intervals": intervals}})
+
     def api_goal(self, p):
         uid = need_uid(p.get("token"))
         v = max(1, min(500, int(p.get("value", 120) or 120)))
@@ -4193,8 +4645,16 @@ class Handler(BaseHTTPRequestHandler):
         today_n = q_one(f"SELECT COUNT(*) n FROM srs WHERE user_id=? AND {LIVE} AND due<=?",
                         (uid, t))["n"]
         plan = {r["due"]: r["n"] for r in rows}
+        review_cfg = review_preferences(uid)
+        completed_today = q_one("""SELECT COUNT(*) n FROM practice_items it
+                                  JOIN practice_groups gp ON gp.gid=it.gid
+                                  WHERE gp.uid=? AND gp.mode='review' AND date(gp.started)=?
+                                    AND it.graded_at IS NOT NULL AND IFNULL(it.dropped,0)=0""", (uid, t))["n"]
         return self._send(200, {"today": today_n, "plan": plan,
-                                "pacing": get_user_setting(uid, "review_pacing", "std") or "std"})
+                                "pacing": get_user_setting(uid, "review_pacing", "std") or "std",
+                                "review_settings": review_cfg,
+                                "completed_today": completed_today,
+                                "remaining_today": max(0, review_cfg["daily_limit"] - completed_today)})
 
     def api_doubt(self, p):
         eqid = resolve_qid(int(p.get("id", 0)))
@@ -4483,6 +4943,198 @@ class Handler(BaseHTTPRequestHandler):
         res = recalc_study_time(uid=str(p.get("uid") or "").strip() or None, dry=dry)
         return self._send(200, res)
 
+    def api_qbanks_meta(self, p):
+        """改题库名称与页面内容。只写覆盖表，不动 qbanks.json。"""
+        uid = need_uid(p.get("token"))
+        bid = str(p.get("id") or "").strip()[:120]
+        bank = _QBANK_BY_ID.get(bid)
+        if not bank:
+            return self._send(404, {"error": "没有这个题库"})
+        if bank.get("owner") and bank["owner"] != uid and not is_admin(uid):
+            return self._send(403, {"error": "只能修改自己建的题库"})
+        name = p.get("name", bank["name"])
+        intro = p.get("intro", bank.get("intro") or "")
+        if not isinstance(name, str) or not name.strip():
+            return self._send(400, {"error": "题库名称不能为空"})
+        name = name.strip()
+        if len(name) > 40:
+            return self._send(400, {"error": "题库名称最多 40 个字符"})
+        if not isinstance(intro, str) or len(intro) > 600:
+            return self._send(400, {"error": "题库简介最多 600 个字符"})
+        with _LOCK:
+            db().execute("""INSERT INTO qbank_meta(bank_id,name,intro,updated) VALUES(?,?,?,?)
+                            ON CONFLICT(bank_id) DO UPDATE SET
+                              name=excluded.name, intro=excluded.intro, updated=excluded.updated""",
+                         (bid, name, intro.strip(), now()))
+            db().commit()
+        load_qbanks()
+        return self._send(200, {"ok": True, "bank": {"id": bid, "name": name, "intro": intro.strip()}})
+
+    def api_qbanks_ignore(self, p):
+        """把自己不想要的题移出「练习新题」。
+
+        qids 为空 + 给了 bank，就是整库开关；给了 qids 就是部分题目。
+        只影响新题抽取，复习计划、真题浏览、错题本都不动 —— 想彻底删掉用「丢弃」。
+        """
+        uid = need_uid(p.get("token"))
+        bid = str(p.get("bank") or "").strip()[:60]
+        on = bool(p.get("on", 1))
+        raw = p.get("qids")
+        qids = [str(x).strip() for x in (raw if isinstance(raw, list) else []) if str(x).strip()]
+        qids = [x for x in qids if re.fullmatch(r"\d+", x)][:3000]
+        if bid and bid not in _QBANK_BY_ID:
+            if bid == "builtin":
+                return self._send(400, {"error": "全部题库请按题目忽略，不支持整库关闭"})
+            return self._send(404, {"error": "没有这个题库"})
+        if bid and not bank_visible(_QBANK_BY_ID.get(bid), uid, is_admin(uid)):
+            return self._send(404, {"error": "没有这个题库"})
+        if not qids:
+            if not bid:
+                return self._send(400, {"error": "请指定题库或题目"})
+            qids = bank_ids_of(bid)
+        if not qids:
+            return self._send(400, {"error": "这个题库没有可操作的题目"})
+        ts = now()
+        with _LOCK:
+            if on:
+                db().executemany("""INSERT OR IGNORE INTO qbank_ignored(uid,bank_id,qid,ts)
+                                    VALUES(?,?,?,?)""",
+                                 [(uid, bid or "builtin", qid, ts) for qid in qids])
+            else:
+                for ch in _chunks(qids, 400):
+                    db().execute("DELETE FROM qbank_ignored WHERE uid=? AND qid IN (%s)"
+                                 % ",".join("?" * len(ch)), (uid, *ch))
+            db().commit()
+        total = q_one("SELECT COUNT(*) n FROM qbank_ignored WHERE uid=?", (uid,))["n"]
+        return self._send(200, {"ok": True, "on": on, "count": len(qids), "ignored": total})
+
+    def api_qbanks_import(self, p):
+        """导入题库：只登记题目归属，不新增题目本身。
+
+        格式与 qbanks.json 的 bank 一致（id/name/book/group_label/groups）。
+        所有 qid 必须已经在题库里，缺一道就整份拒绝，避免出现「一半能练一半点开 404」。
+        普通账号建的题库只对自己可见（个性化题库）；管理员带 shared=1 可建全体共享的题库。
+        """
+        uid = need_uid(p.get("token"))
+        payload = p.get("bank") if isinstance(p.get("bank"), dict) else p.get("data")
+        if not isinstance(payload, dict):
+            return self._send(400, {"error": "题库内容格式不对"})
+        bid = str(payload.get("id") or "").strip()
+        if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{1,39}", bid):
+            return self._send(400, {"error": "题库 ID 只能用 2-40 位字母、数字、下划线或短横线"})
+        shared = bool(p.get("shared")) and is_admin(uid)
+        # 个人题库用 `<uid>:<bid>` 做内部键，避免两个账号取同一个 id 互相覆盖
+        internal = bid if shared else "%s:%s" % (uid, bid)
+        if internal in _QBANK_BY_ID:
+            return self._send(409, {"error": "这个题库 ID 已存在，请换一个"})
+        bank = _norm_bank(payload)
+        if not bank:
+            return self._send(400, {"error": "题库里没有题目，至少需要一个题集"})
+        qids = [x["qid"] for g in bank["groups"] for x in g["items"]]
+        missing = []
+        for ch in _chunks(qids, 400):
+            got = {str(r["qid"]) for r in q_all(
+                "SELECT qid FROM qdb.questions WHERE qid IN (%s)" % ",".join("?" * len(ch)), tuple(ch))}
+            missing += [q for q in ch if q not in got]
+        if missing:
+            return self._send(400, {"error": "有 %d 道题不在题库里（如 %s），请先导入题目再建题库"
+                                             % (len(missing), "、".join(missing[:5]))})
+        with _LOCK:
+            db().execute("""INSERT OR REPLACE INTO qbank_custom(bank_id,payload,created,uid)
+                            VALUES(?,?,?,?)""",
+                         (internal, json.dumps(payload, ensure_ascii=False), now(),
+                          "" if shared else uid))
+            db().commit()
+        load_qbanks()
+        return self._send(200, {"ok": True, "id": internal, "total": bank["total"],
+                                "bank": next((x for x in qbanks_meta(uid, is_admin(uid))
+                                              if x["id"] == internal), None)})
+
+    def api_qbanks_from_paper(self, p):
+        """把一套试卷收进「个性化题库」（普通账号可用）。
+
+        题号直接读 paper_items（导入过的卷）或按 questions.paper 聚合，
+        所以用户不需要自己拼 qid 清单就能建一个可整库练习的题库。
+        """
+        uid = need_uid(p.get("token"))
+        paper = str(p.get("paper") or "").strip()
+        name = str(p.get("name") or "").strip()[:40]
+        if not paper:
+            return self._send(400, {"error": "请选择一套试卷"})
+        items = []
+        try:
+            items = [str(r["qid"]) for r in q_all(
+                "SELECT qid FROM qdb.paper_items WHERE paper_id=? ORDER BY pos", (paper,))]
+        except Exception:
+            items = []
+        if not items:
+            items = [str(r["qid"]) for r in q_all(
+                "SELECT qid FROM qdb.questions WHERE paper=? ORDER BY module, category, id", (paper,))]
+        items = [x for x in items if re.fullmatch(r"\d+", x)]
+        if len(items) < 2:
+            return self._send(400, {"error": "这套试卷还没有足够题目，暂时不能建成题库"})
+        if not name:
+            row = q_one("SELECT name FROM qdb.papers WHERE id=?", (paper,)) \
+                or q_one("SELECT paper name FROM qdb.questions WHERE paper=? LIMIT 1", (paper,))
+            name = str((row or {}).get("name") or paper)[:40]
+        # 内部键用短摘要：试卷名可能几十个汉字，直接当 id 会让 URL 变很长
+        internal = "%s:%s" % (uid, hashlib.sha1(paper.encode("utf-8")).hexdigest()[:10])
+        if internal in _QBANK_BY_ID:
+            return self._send(409, {"error": "这套试卷已经在你的题库里了"})
+        payload = {"id": internal.rsplit(":", 1)[-1], "name": name,
+                   "group_label": "试卷题", "intro": "",
+                   "groups": [{"key": paper, "n": len(items),
+                               "items": [{"qid": q, "no": i + 1} for i, q in enumerate(items)]}]}
+        with _LOCK:
+            db().execute("""INSERT OR REPLACE INTO qbank_custom(bank_id,payload,created,uid)
+                            VALUES(?,?,?,?)""",
+                         (internal, json.dumps(payload, ensure_ascii=False), now(), uid))
+            db().commit()
+        load_qbanks()
+        return self._send(200, {"ok": True, "id": internal, "total": len(items),
+                                "bank": next((x for x in qbanks_meta(uid, is_admin(uid))
+                                              if x["id"] == internal), None)})
+
+    def api_qbanks_delete(self, p):
+        """删除个性化题库（系统共享题库不允许删，只能整库移出新题）。"""
+        uid = need_uid(p.get("token"))
+        bid = str(p.get("id") or "").strip()[:120]
+        bank = _QBANK_BY_ID.get(bid)
+        if not bank:
+            return self._send(404, {"error": "没有这个题库"})
+        if not bank.get("owner"):
+            return self._send(400, {"error": "系统题库不能删除，可以整库移出新题"})
+        if bank["owner"] != uid and not is_admin(uid):
+            return self._send(403, {"error": "只能删除自己建的题库"})
+        with _LOCK:
+            db().execute("DELETE FROM qbank_custom WHERE bank_id=?", (bid,))
+            db().execute("DELETE FROM qbank_meta WHERE bank_id=?", (bid,))
+            db().execute("DELETE FROM qbank_ignored WHERE bank_id=?", (bid,))
+            db().commit()
+        load_qbanks()
+        return self._send(200, {"ok": True, "id": bid})
+
+    def api_admin_paper_lock(self, p):
+        """全局锁定/解锁试卷。锁定只影响日常抽新题，不影响整卷考试入口。"""
+        need_admin(p.get("token"))
+        ids = p.get("papers")
+        if not isinstance(ids, list):
+            return self._send(400, {"error": "papers 必须是试卷编号数组"})
+        locked = 1 if bool(p.get("locked")) else 0
+        known = {str(row["id"]) for row in exam_paper_list(limit=1000)}
+        selected = list(dict.fromkeys(str(x).strip() for x in ids if str(x).strip()))
+        if any(paper not in known for paper in selected):
+            return self._send(400, {"error": "试卷列表已变化，请刷新后重试"})
+        with _LOCK:
+            for paper in selected:
+                if locked:
+                    db().execute("INSERT OR REPLACE INTO qdb.paper_locks(paper_id,locked,updated) VALUES(?,1,?)",
+                                 (paper, now()))
+                else:
+                    db().execute("DELETE FROM qdb.paper_locks WHERE paper_id=?", (paper,))
+            db().commit()
+        return self._send(200, {"ok": True, "locked": locked, "count": len(selected)})
+
     def api_admin_paper_import(self, p):
         """按「完整试卷」导入习题（管理员）。
 
@@ -4494,9 +5146,11 @@ class Handler(BaseHTTPRequestHandler):
         need_admin(p.get("token"))
         payload = p.get("data") if isinstance(p.get("data"), dict) else p
         dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
+        link_only = str(p.get("link_only") or "").strip() in ("1", "true", "yes")
         try:
             with _LOCK:
-                res = paper_import.import_paper(db(), payload, dry=dry, prefix="qdb")
+                res = paper_import.import_paper(db(), payload, dry=dry, prefix="qdb",
+                                                link_only=link_only)
         except ValueError as e:
             return self._send(400, {"error": str(e)})
         except sqlite3.OperationalError as e:
@@ -4652,7 +5306,72 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": "恢复失败：%s" % e})
 
     PREFS_KEYS = ("limits", "limitOn", "theme", "fontscale", "focus", "navfit",
-                  "answerMode", "readw", "sessionSize", "rmouse", "seen", "navOrder")
+                  "answerMode", "readw", "sessionSize", "rmouse", "seen")
+
+    def api_workspace(self, p):
+        uid = need_uid(p.get("token"))
+        day = today()
+        try:
+            changes = {}
+            name = None
+            if "name" in p:
+                raw_name = p["name"]
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise ValueError("昵称不能为空")
+                name = raw_name.strip()
+                if len(name) > 12:
+                    raise ValueError("昵称最多 12 个字符")
+            if "signature" in p:
+                if not isinstance(p["signature"], str) or len(p["signature"]) > 80:
+                    raise ValueError("签名最多 80 个字符")
+                changes["signature"] = p["signature"].strip()
+            for key in ("signature_image", "background"):
+                if key in p:
+                    changes[key] = workspace_image(p[key])
+            if "mode" in p:
+                if p["mode"] not in WORKSPACE_MODES:
+                    raise ValueError("请选择有效的时长口径")
+                changes["mode"] = p["mode"]
+            if "card_ratio" in p:
+                ratio = str(p["card_ratio"] or "").strip()
+                if not WORKSPACE_RATIO.match(ratio):
+                    raise ValueError("卡片比例须写成 16:9 这样的宽:高，且每边 1-40")
+                changes["card_ratio"] = ratio
+            if "card_fields" in p:
+                raw_fields = p["card_fields"]
+                if not isinstance(raw_fields, list):
+                    raise ValueError("卡片信息配置格式不对")
+                picked = []
+                for key in raw_fields:
+                    if key in WORKSPACE_FIELDS and key not in picked:
+                        picked.append(key)
+                if not picked:
+                    raise ValueError("至少保留一项卡片信息")
+                changes["card_fields"] = picked
+            if "card_mask" in p:
+                mask = p["card_mask"]
+                if type(mask) is not int or not 0 <= mask <= 100:
+                    raise ValueError("卡片蒙版须为 0 至 100 的整数（百分比）")
+                changes["card_mask"] = mask
+            if "minutes" in p:
+                minutes = p["minutes"]
+                if p.get("day") != day:
+                    return self._send(409, {"error": "已跨日，请刷新后再填写今日时长"})
+                if minutes is not None and (type(minutes) is not int or not 0 <= minutes <= 1440):
+                    raise ValueError("分钟数须为 0 至 1440 之间的整数")
+                changes["minutes"] = minutes
+        except ValueError as error:
+            return self._send(400, {"error": str(error)})
+        with _LOCK, db() as conn:
+            prefs = workspace_preferences(uid, day)
+            prefs.update(changes)
+            set_user_setting(uid, "workspace", json.dumps(prefs, ensure_ascii=False))
+            if name is not None:
+                conn.execute("UPDATE users SET name=? WHERE id=?", (name, uid))
+        result = {"ok": True, "workspace": prefs}
+        if name is not None:
+            result["name"] = name
+        return self._send(200, result)
 
     def api_prefs(self, p):
         """保存本机偏好到当前账号。写入为「合并」：seen 取并集（保留最近 800 条），
@@ -4692,17 +5411,6 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     merged["limits"] = lm
-                continue
-            if k == "navOrder":
-                # 左侧功能栏的自定义顺序：只收「#/xxx」形式的路由，去重、限长；
-                # 整份覆盖（不合并），因为顺序本身就是一份完整列表。
-                if isinstance(v, list):
-                    seq = []
-                    for h in v:
-                        h = str(h or "").strip()[:40]
-                        if h.startswith("#/") and h not in seq:
-                            seq.append(h)
-                    merged["navOrder"] = seq[:40]
                 continue
             merged[k] = v
         ts = now()

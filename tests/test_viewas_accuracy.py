@@ -184,10 +184,12 @@ class ViewAsAuthorizationTest(unittest.TestCase):
                       "/api/accuracy/v2", "/api/browse", "/api/facets", "/api/question",
                       "/api/kadian", "/api/wrongbook/stats", "/api/practice/today",
                       "/api/practice/group", "/api/coach/live", "/api/heatmap", "/api/streak", "/api/weak",
-                      "/api/study-time/stat", "/api/materials", "/api/doubts", "/api/search"):
+                      "/api/materials", "/api/doubts", "/api/search"):
             with self.subTest(route=route):
                 self.assertIn(route, allowlist)
                 self.assertRegex(js, re.escape(route))
+        # The old time chart was removed from the dashboard. Existing read clients remain supported.
+        self.assertIn("/api/study-time/stat", allowlist)
         for route in ("/api/next", "/api/prefs", "/api/export/mydata", "/api/user-backup/config",
                       "/api/encourage", "/api/teacher/student", "/api/coach/peers"):
             self.assertNotIn(route, allowlist)

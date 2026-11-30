@@ -223,6 +223,62 @@ console.log(JSON.stringify({ session: Array.from(session.entries()), hash: locat
         self.assertIn(["dashboard", ""], result["events"])
 
 
+class GradeConfirmationTest(unittest.TestCase):
+    def test_failed_grade_stays_on_question_and_can_be_retried(self):
+        source = APP_JS.read_text(encoding="utf-8")
+        grade = extract_js_function(source, "doGrade")
+        script = grade + r"""
+const assert = require('node:assert/strict');
+const card = { id: 42, qid: 'test-card' };
+const S = { queue: [card], idx: 0, chosen: 'A', gid: 'test-group', times: [], rev: {} };
+const state = { session: S };
+const events = [];
+let reply = new Error('offline');
+const POST = async (_, body) => {
+  events.push(['request', body.revise]);
+  if (reply instanceof Error) throw reply;
+  return reply;
+};
+const isRev = () => true;
+const qElapsed = () => 123;
+const stopLimitTimer = () => {};
+const toast = text => events.push(['toast', text]);
+const markPractice = () => events.push(['mark']);
+const refreshSide = () => {};
+const saveSession = () => {};
+const syncRevGrade = () => {};
+const gradeLabel = String;
+const nextCard = () => events.push(['next']);
+(async () => {
+  for (const failure of [new Error('offline'), {}]) {
+    reply = failure;
+    events.length = 0;
+    await doGrade(4);
+    assert.equal(S._grading, false);
+    assert.equal(S.rev[42].g, undefined);
+    assert.deepEqual(S.times, []);
+    assert.deepEqual(events, [['request', 0], ['toast', '评分未确认，请检查网络后重试']]);
+  }
+  events.length = 0;
+  reply = {ok: true, interval: 1};
+  await doGrade(4);
+  assert.equal(S.rev[42].g, 4);
+  assert.deepEqual(S.times, [123]);
+  assert.deepEqual(events.map(event => event[0]), ['request', 'mark', 'toast', 'next']);
+  events.length = 0;
+  reply = new Error('offline');
+  await doGrade(3);
+  assert.equal(S.rev[42].g, 4);
+  assert.equal(S.rev[42].iv, 1);
+  assert.deepEqual(events, [['request', 1], ['toast', '评分未确认，请检查网络后重试']]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        if not shutil.which("node"):
+            self.skipTest("Node.js unavailable")
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class StudyCreditAndReadTransactionTest(unittest.TestCase):
     def setUp(self):
         self.ReadTx, self.read_tx_bindings = production_read_tx_class()

@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = '20261129a';
+const APP_VER = 're1.2.0-preview.20261130u';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -72,12 +72,12 @@ function setViewAs(uid, name) {
   document.documentElement.setAttribute('data-viewas', VIEWAS ? '1' : '');
   // 顶栏 / 侧栏立刻跟着切换：退出查看或切人时不用等下一次路由
   try { renderCoachShell(); } catch (e) { }
-  try { renderNav(); } catch (e) { }
+  try { renderNav(); syncWorkspaceSignature(); } catch (e) { }
 }
 /* 代看时侧栏只留「看数据」的入口：答题类（练习/复习/模考）、设置、陪伴者本身都收起来，
    避免点进去一个注定不能用的页面。 */
-const VIEWAS_NAV_OK = ['#/', '#/wrongbook', '#/favorites', '#/browse', '#/kadian', '#/stats'];
-const VIEWAS_BLOCK = ['#/study', '#/review', '#/exam', '#/settings', '#/coach', '#/coach/encourage'];
+const VIEWAS_NAV_OK = ['#/wrongbook', '#/favorites', '#/browse', '#/kadian'];
+const VIEWAS_BLOCK = ['#/learn', '#/study', '#/review', '#/exam', '#/materials', '#/settings', '#/coach', '#/coach/encourage', '#/papers', '#/bank/manage'];
 
 function withU(p) {
   let s = p + (p.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(tok());
@@ -139,6 +139,9 @@ const esc = (s) => (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;
 /* 视图容器：所有 viewXxx 都往这里写。外层 #app 只负责宽度与内边距，
    代看时的只读条 / 实时卡（#coach-shell）挂在它上面，因此不会被视图重绘冲掉。 */
 const app = document.getElementById('app-body');
+document.getElementById('skip-to-content')?.addEventListener('click', () => {
+  document.getElementById('app').focus();
+});
 let BOOT = null;
 
 const state = { session: null, exam: null, ink: Object.create(null), inkTxt: Object.create(null), inkRef: null, ul: Object.create(null), gradeCtx: null };
@@ -238,7 +241,22 @@ function downloadMd(filename, text) {
 
 const MODE_LABEL = { new: '新题', mix: '智能复习', review: '复习', wrong: '错题重练', wrongredo: '错题重练', fav: '收藏练习', material: '材料组题', exam: '模拟考试' };
 /* 记忆曲线四档：值对应 SM2 评分（1 again / 3 hard / 4 good / 5 easy），顺序对应键盘 1/2/3/4 */
-const GRADE_DEF = [{ v: 1, n: '忘记' }, { v: 3, n: '困难' }, { v: 4, n: '一般' }, { v: 5, n: '熟悉' }];
+const GRADE_DEF = [{ v: 1, n: '忘记', key: 'again' }, { v: 3, n: '困难', key: 'hard' }, { v: 4, n: '一般', key: 'good' }, { v: 5, n: '熟悉', key: 'easy' }];
+let REVIEW_PREFS = { daily_limit: 40, intervals: { again: 1, hard: 1, good: 3, easy: 5 } };
+function gradeIntervalDays(grade) {
+  const item = GRADE_DEF.find(x => x.v === +grade);
+  return Math.max(1, Number(REVIEW_PREFS.intervals[item?.key] || 1));
+}
+function gradeDueLabel(grade, card) {
+  const table = card && card.review_intervals;
+  const predicted = table && table[String(grade)];
+  if (predicted !== undefined && predicted !== null) {
+    const days = Math.max(1, Number(predicted));
+    return days === 1 ? '1 天后' : `${days} 天后`;
+  }
+  const days = gradeIntervalDays(grade);
+  return days === 1 ? '1 天后' : `${days} 天后`;
+}
 const GRADE_BY_KEY = { '1': 1, '2': 3, '3': 4, '4': 5 };
 /* 复习模式点选项答对时，自动写进记忆曲线的档位：熟悉程度 3 =「一般」(good)，即 SM2 的 grade 4。
    想改成答对记「困难」就把这里换成 3，记「熟悉」换成 5。 */
@@ -280,6 +298,8 @@ function saveSession() {
       gid: S.gid || '', rev: S.rev || {},
       // 模拟考试的截止时间要跟着快照走：刷新 / 切后台回来，倒计时还是原来那条命
       examMeta: S.examMeta || null, examDeadline: S.examDeadline || 0,
+      reviewDurationMs: S.reviewDurationMs || 0, reviewCount: S.reviewCount || 0, reviewPoolDone: !!S.reviewPoolDone, reviewEnded: !!S.reviewEnded,
+      reviewCounted: Array.from(S.reviewCounted || []),
       kind: 'study', savedAt: Date.now(), cAcc: allElapsed(S), qAcc: qElapsed(S), qQid: S.qQid || null,
       qTimes: S.qTimes || {},
     }));
@@ -328,6 +348,9 @@ function resumeSession() {
     gid: o.gid || '',
     examMeta: o.examMeta || null,
     examDeadline: +o.examDeadline || 0,
+    reviewDurationMs: +o.reviewDurationMs || 0, reviewCount: +o.reviewCount || 0,
+    reviewPoolDone: !!o.reviewPoolDone, reviewEnded: !!o.reviewEnded,
+    reviewCounted: new Set(o.reviewCounted || []),
   };
   try {
     loadInkStore();                 // 同一标签页刷新后，本次答题已画的笔迹接回来
@@ -341,16 +364,6 @@ function resumeSession() {
     clearSession();
     try { viewDashboard(); } catch (e2) { location.hash = '#/'; }
   }
-}
-function resumeAgo(ts) {
-  if (!ts) return '—';
-  const sec = Math.floor((Date.now() - ts) / 1000);
-  if (sec < 60) return '刚刚';
-  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
-  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
-  const d = new Date(ts);
-  const p = n => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 /* ---------- router ---------- */
@@ -408,7 +421,7 @@ function route() {
     location.hash = '#/';
     return;
   }
-  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.getAttribute('href').split('?')[0] === h));
+  syncNavActive(h);
   if (h === '#/coach') return viewCoach();
   if (h === '#/coach/peer') {
     const sid = new URLSearchParams(location.hash.split('?')[1] || '').get('uid');
@@ -417,8 +430,11 @@ function route() {
   }
   if (h === '#/coach/encourage') return viewTeacherEncourage();
   if (h === '#/') return viewDashboard();
+  if (h === '#/learn' || h === '#/bank') return viewSectionHub(h === '#/learn' ? 'learn' : 'bank');
   if (h === '#/study') return viewStudy();
-  if (h === '#/review') return startSession({ mode: 'review' });
+  if (h === '#/papers') return viewPapers();
+  if (h === '#/bank/manage') return viewBankManage();
+  if (h === '#/review') return viewReviewSetup();
   if (h === '#/browse') return viewBrowse();
   if (h === '#/kadian') return viewKadian();
   if (h === '#/wrongbook') return viewWrongbook();
@@ -426,7 +442,7 @@ function route() {
   if (h === '#/exam') return viewExam();
   if (h === '#/materials') return viewMaterials();
   if (h === '#/doubts') return viewDoubts();
-  if (h === '#/stats') return viewStats();
+  if (h === '#/stats') return viewSectionHub('learn', { openStats: true });
   if (h === '#/today') return viewToday();
   if (h === '#/settings') return viewSettings();
   if (h === '#/detail') {
@@ -441,13 +457,7 @@ window.addEventListener('hashchange', () => { nav(); });
 async function refreshSide() {
   try {
     const s = await API('/api/stats');
-    document.getElementById('side-stats').innerHTML = `
-      <div class="stat-chip"><span>待复习</span><b style="color:var(--warn)">${s.due_review}</b></div>
-      <div class="stat-chip"><span>未学新题</span><b style="color:var(--brand)">${s.new}</b></div>
-      <div class="stat-chip"><span>已学</span><b>${s.learned}</b></div>
-      <div class="stat-chip"><span>今日已练</span><b style="color:var(--ok)">${s.studied_today}</b></div>
-      <div class="stat-chip"><span>错题本</span><b style="color:var(--bad)">${s.wrong}</b></div>
-      <div class="stat-chip"><span>收藏</span><b style="color:var(--purple)">${s.fav}</b></div>`;
+    syncDueNav(s.due_review);
     return s;
   } catch (e) { return null; }
 }
@@ -456,127 +466,703 @@ function loading(t = '加载中…') { app.innerHTML = `<div class="loading">${t
 function fatal(e) { app.innerHTML = `<div class="card" style="border-color:var(--bad)">出错了：${esc(String(e))}
   <div class="row" style="margin-top:14px"><button class="btn ghost" onclick="location.reload()">重试</button></div></div>`; }
 
+function workspaceHead(title, description, backHref = '', backLabel = '', actions = '') {
+  return `<header class="work-head workspace-head">
+    <div>
+      ${backHref ? `<a class="work-text-link workspace-back" href="${backHref}">${uiIcon('arrow')} ${backLabel}</a>` : ''}
+      <h1>${esc(title)}</h1>
+      ${description ? `<p class="sub">${esc(description)}</p>` : ''}
+    </div>
+    ${actions ? `<div class="workspace-actions">${actions}</div>` : ''}
+  </header>`;
+}
+
 /* ---------- dashboard ---------- */
+function dashboardLocalDay(offset = 0) {
+  const date = new Date();
+  date.setDate(date.getDate() + offset);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+const DASH_HEAT_DAYS = 180;
+const DASH_HEAT_API = `/api/heatmap?days=${DASH_HEAT_DAYS}`;
+
+function bindDashboardHeatmap(body, request) {
+  const today = dashboardLocalDay();
+  const first = dashboardLocalDay(1 - DASH_HEAT_DAYS);
+  const padding = (new Date(first + 'T00:00:00').getDay() + 6) % 7;
+  const dates = Array.from({ length: DASH_HEAT_DAYS }, (_, i) => dashboardLocalDay(i + 1 - DASH_HEAT_DAYS));
+  const labels = dates.flatMap((date, index) => {
+    const column = Math.floor((padding + index) / 7) + 1;
+    // 月份标注对齐该月第一天所在的周。
+    return date.endsWith('-01') && column > 1 ? [{ column, month: Number(date.slice(5, 7)) }] : [];
+  });
+  async function load(pending) {
+    const data = await pending.catch(() => null);
+    if (!body.isConnected) return;
+    body.setAttribute('aria-busy', 'false');
+    if (!Array.isArray(data?.days)) {
+      body.innerHTML = '<p class="folio-chart-message">暂时无法加载练习热力图。 <button type="button" class="work-text-link">重试</button></p>';
+      body.querySelector('button').onclick = () => {
+        body.setAttribute('aria-busy', 'true');
+        body.textContent = '正在加载练习热力图…';
+        load(API(DASH_HEAT_API));
+      };
+      return;
+    }
+    const counts = new Map(data.days.map(({ d, n }) => [d, n]));
+    const activeCounts = dates.map(date => counts.get(date) || 0).filter(n => n > 0).sort((a, b) => a - b);
+    const cuts = [1];
+    // 使用有练习的日期做分位切分，避免少数高题量日期压低其他日期的颜色。
+    for (const q of [.15, .30, .43, .55, .68, .80, .92]) {
+      const value = activeCounts[Math.round(q * (activeCounts.length - 1))] || 1;
+      cuts.push(Math.max(value, cuts[cuts.length - 1] + 1));
+    }
+    const total = activeCounts.reduce((sum, n) => sum + n, 0);
+    body.innerHTML = `<div class="folio-heat-layout" style="--heat-weeks:${Math.ceil((DASH_HEAT_DAYS + padding) / 7)}">
+      <div class="folio-heat-months" aria-hidden="true">${labels.map(({ column, month }) => `<span style="grid-column:${column}">${month}月</span>`).join('')}</div>
+      <div class="folio-heat-weekdays" aria-hidden="true"><span>一</span><span>三</span><span>五</span><span>日</span></div>
+      <div class="folio-heat-grid" role="group" aria-label="近 180 天每日练习题量，使用方向键选日期">
+        ${'<span aria-hidden="true"></span>'.repeat(padding)}
+        ${dates.map(date => {
+          const count = counts.get(date) || 0;
+          const level = cuts.filter(cut => count >= cut).length;
+          const label = `${date} · 完成 ${count} 题`;
+          return `<button type="button" class="heat-cell l${level}" data-date="${date}" tabindex="-1" aria-pressed="false"${date === today ? ' aria-current="date"' : ''} aria-label="${label}" title="${label}"></button>`;
+        }).join('')}
+      </div>
+    </div>
+    <div class="folio-heat-caption"><span>${activeCounts.length} 天有练习 · 共 ${total.toLocaleString()} 题</span><span class="folio-heat-scale" aria-label="颜色由浅到深表示练习题数从少到多">少 ${[0, 2, 4, 6, 8].map(level => `<i class="heat-cell l${level}" aria-hidden="true"></i>`).join('')} 多</span></div>
+    <div class="folio-heat-caption folio-heat-selection"><span role="status"></span><a class="work-text-link" href="#/today">查看回溯 ${uiIcon('arrow')}</a></div>`;
+    const buttons = [...body.querySelectorAll('button[data-date]')];
+    const status = body.querySelector('[role="status"]');
+    const link = body.querySelector('a');
+    let selected;
+    const select = button => {
+      if (selected) {
+        selected.setAttribute('aria-pressed', 'false');
+        selected.tabIndex = -1;
+      }
+      selected = button;
+      button.setAttribute('aria-pressed', 'true');
+      button.tabIndex = 0;
+      const date = button.dataset.date;
+      status.textContent = `${date === today ? '今天' : date.slice(5).replace('-', '/')} · 完成 ${(counts.get(date) || 0).toLocaleString()} 题`;
+      link.href = date === today ? '#/today' : '#/today?date=' + date;
+    };
+    buttons.forEach((button, index) => {
+      button.onclick = () => select(button);
+      button.onkeydown = event => {
+        const row = (index + padding) % 7;
+        const delta = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: row > 0 ? -1 : 0, ArrowDown: row < 6 ? 1 : 0 }[event.key];
+        if (delta === undefined) return;
+        event.preventDefault();
+        const next = delta && buttons[index + delta];
+        if (!next) return;
+        select(next);
+        next.focus();
+      };
+    });
+    select(buttons[buttons.length - 1]);
+  }
+  load(request);
+}
+
+/* 时长口径（新题 / 作答 / 手动）已停用：卡片改为固定拆出答题、复习、解析三段，
+   见 timeStripHtml()。服务端仍保留 mode / minutes 字段，老数据不会报错。 */
+let workspacePrefs = null;
+let workspaceRequest = null;
+
+function workspaceImageSrc(value) {
+  return typeof value === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : '';
+}
+
+function syncWorkspaceSignature() {
+  const profile = document.getElementById('workspace-profile');
+  const signature = document.getElementById('workspace-signature');
+  profile.disabled = !ME || !!VIEWAS;
+  const image = workspaceImageSrc(workspacePrefs?.signature_image);
+  const text = workspacePrefs?.signature || '';
+  signature.hidden = profile.disabled || !(image || text);
+  signature.innerHTML = signature.hidden ? '' : `${image ? `<img src="${image}" alt="">` : ''}${text ? `<span>${esc(text)}</span>` : ''}`;
+  const name = ME?.name || ME?.username || '考公脑库';
+  profile.setAttribute('aria-label', profile.disabled ? name : `${name}，编辑昵称和签名`);
+  profile.title = profile.disabled ? name : '编辑昵称和签名';
+}
+
+function loadWorkspacePrefs() {
+  if (VIEWAS || !ME) return Promise.resolve(null);
+  if (workspaceRequest) return workspaceRequest;
+  const account = ME;
+  workspaceRequest = API('/api/workspace').then(result => {
+    if (ME !== account) return null;
+    workspacePrefs = result.workspace || null;
+    syncWorkspaceSignature();
+    return workspacePrefs;
+  }).catch(() => null).finally(() => { workspaceRequest = null; });
+  return workspaceRequest;
+}
+
+function heroAccPct(box) {
+  return box && box.n ? Math.round(box.acc) : null;
+}
+
+/* 今日 / 历史两个整体正确率恒常并排显示（不再提供隐藏开关） */
+function heroAccNums(acc) {
+  const rows = [['today', '今日'], ['history', '历史']];
+  return `<div class="folio-acc-nums">${rows.map(([id, label]) => {
+    const box = id === 'today' ? acc.today : acc.history;
+    const pct = heroAccPct(box);
+    return `<div class="folio-acc-num${pct == null ? ' is-empty' : ''}">
+      <span>${label}正确率</span>
+      <strong>${pct == null ? '—' : pct + '<small>%</small>'}</strong>
+      <em>${box && box.n ? box.n.toLocaleString() + ' 题' : '暂无作答'}</em>
+      <i aria-hidden="true"><b style="width:${pct == null ? 0 : pct}%"></b></i>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function heroAccModuleGrid(box) {
+  const rows = new Map(((box && box.by_module) || []).map(x => [x.k, x]));
+  return (BOOT.modules || []).map(({ module }) => {
+    const row = rows.get(module);
+    const pct = row && row.n ? Math.round(row.acc) : null;
+    return `<a class="folio-acc-module${pct == null ? ' is-empty' : ''}" href="#/study?mode=new&module=${encodeURIComponent(module)}" aria-label="练习${esc(module)}新题">
+      <span>${esc(module)}</span><strong>${pct == null ? '—' : pct + '%'}</strong>
+      <i aria-hidden="true"><b style="width:${pct == null ? 0 : pct}%"></b></i>
+    </a>`;
+  }).join('');
+}
+
+/* 今日各模块与历史各模块合并成同一格，靠两个小按钮切口径；两档恒常都在 */
+function heroAccModules(acc) {
+  const tabs = [['today', '今日'], ['history', '历史']];
+  const first = tabs[0][0];
+  return `<div class="folio-acc-modules" data-acc-range="${first}">
+    <div class="folio-acc-modules-head">
+      <span>各模块正确率</span>
+      <div class="folio-acc-tabs" role="tablist" aria-label="各模块正确率时间段">
+        ${tabs.map(([id, label]) => `<button type="button" role="tab" data-acc-range="${id}" aria-selected="${id === first}"${id === first ? ' class="is-on"' : ''}>${label}</button>`).join('')}
+      </div>
+    </div>
+    <div class="folio-acc-module-grid">${heroAccModuleGrid(first === 'today' ? acc.today : acc.history)}</div>
+  </div>`;
+}
+
+function heroAccuracyHtml(acc) {
+  if (!acc) acc = { today: { n: 0, by_module: [] }, history: { n: 0, by_module: [] } };
+  const nums = heroAccNums(acc);
+  const mods = heroAccModules(acc);
+  return `<div class="folio-acc-pair">${nums}${mods}</div>`;
+}
+
+/* 卡片上的「今日 / 历史」切换：只换模块网格，不重绘整张卡片 */
+function bindHeroAcc(host, acc) {
+  if (!host || host._kgAccBound) return;
+  host._kgAccBound = true;
+  host.addEventListener('click', event => {
+    const btn = event.target.closest('.folio-acc-tabs [data-acc-range]');
+    if (!btn || !host.contains(btn) || !acc) return;
+    const wrap = btn.closest('.folio-acc-modules');
+    const grid = wrap && wrap.querySelector('.folio-acc-module-grid');
+    if (!grid) return;
+    const range = btn.dataset.accRange;
+    wrap.dataset.accRange = range;
+    wrap.querySelectorAll('.folio-acc-tabs [data-acc-range]').forEach(item => {
+      const on = item === btn;
+      item.classList.toggle('is-on', on);
+      item.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    grid.innerHTML = heroAccModuleGrid(range === 'today' ? acc.today : acc.history);
+  });
+}
+
+/* 今日总复习时长作为主信息，答题 / 复习 / 解析统一作为下方小字分项 */
+function timeStripHtml(stats) {
+  const parts = (stats && stats.today_parts) || {};
+  const total = Number(stats && stats.today_ms) || 0;
+  return `<span class="folio-time-total"><i>今日总复习</i><b class="folio-time-total-value">${durHtml(total)}</b></span>` +
+    `<span class="folio-time-parts">${[['answer', '答题'], ['review', '复习'], ['analysis', '解析']]
+      .map(([k, label]) => `<span><i>${label}</i><b>${durHtml(parts[k])}</b></span>`).join('')}</span>`;
+}
+
+function renderWorkspaceHero(hero, stats, prefs) {
+  if (!hero) return;
+  const strip = hero.querySelector('.folio-time-strip');
+  if (strip) {
+    strip.innerHTML = timeStripHtml(stats);
+    strip.title = '今日答题、复习与看解析分别用的时间';
+  }
+  const badge = hero.querySelector('.folio-time-manual');
+  if (badge) badge.hidden = true;
+  const ratio = String(prefs?.card_ratio || '16:9').replace(':', '/');
+  hero.style.setProperty('--folio-ratio', ratio);
+  syncCardMinHeight(hero);
+  const acc = hero.querySelector('#folio-accuracy');
+  if (acc) {
+    acc.innerHTML = heroAccuracyHtml(hero._kgAcc);
+    bindHeroAcc(acc, hero._kgAcc);
+  }
+  const image = hero.querySelector('.folio-custom-cover');
+  const source = workspaceImageSrc(prefs?.background);
+  if (source) image.src = source;
+  else image.removeAttribute('src');
+  image.hidden = !source;
+  // 蒙版浓度：0 = 背景图原样，100 = 完全被纸色盖住（.folio-study::before 的不透明度）
+  const mask = heroMask(prefs);
+  hero.style.setProperty('--folio-mask', String(mask / 100));
+  hero.classList.toggle('has-cover', Boolean(source));
+  hero.classList.toggle('is-sheer', mask < 55);
+}
+
+function heroMask(prefs) {
+  const value = Number(prefs && prefs.card_mask);
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : 78;
+}
+
+/* 卡片比例只当「最小高度」用。
+   以前用 aspect-ratio 写死高度：内容一多（多选了正确率、窄一点的宽屏）就会溢出卡片外，
+   而下半截没有背景图、也没有蒙版，看着像蒙版错位。改为按宽度算出目标高度设成 min-height，
+   卡片随内容长高时背景与蒙版始终盖满整张卡。 */
+function syncCardMinHeight(hero) {
+  if (!hero) return;
+  const [rw, rh] = String(hero.style.getPropertyValue('--folio-ratio') || '16/9').split('/').map(Number);
+  let lastWidth = 0;
+  const apply = () => {
+    if (!hero.isConnected) return;
+    const width = hero.clientWidth;
+    const wide = window.innerWidth >= 900;
+    if (!wide || !width || !(rw > 0) || !(rh > 0)) {
+      hero.style.minHeight = '';
+      lastWidth = 0;
+      return;
+    }
+    if (width === lastWidth) return;
+    lastWidth = width;
+    hero.style.minHeight = Math.round(width * rh / rw) + 'px';
+  };
+  apply();
+  try {
+    if (hero._kgRatioRO) hero._kgRatioRO.disconnect();
+    const ro = new ResizeObserver(apply);
+    ro.observe(hero.parentElement || hero);   // 观察外层，避免改自身高度又触发自己
+    hero._kgRatioRO = ro;
+  } catch (e) {
+    window.addEventListener('resize', apply, { passive: true });
+  }
+}
+
+async function compressWorkspaceImage(file, kind) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 12 * 1024 * 1024) {
+    throw new Error('请选择 12 MB 以内的 PNG、JPEG 或 WebP 图片');
+  }
+  const image = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement('canvas');
+    const limit = kind === 'signature_image' ? 256 : 1440;
+    const scale = Math.min(1, limit / Math.max(image.width, image.height));
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const context = canvas.getContext('2d');
+    for (const quality of [.86, .68, .48, .32]) {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/webp', quality);
+      if (data.length <= 320000 && workspaceImageSrc(data)) return data;
+      canvas.width = Math.max(1, Math.round(canvas.width * .78));
+      canvas.height = Math.max(1, Math.round(canvas.height * .78));
+    }
+    throw new Error('图片压缩失败，请换一张图片');
+  } finally {
+    image.close();
+  }
+}
+
+async function openWorkspaceEditor(section, trigger, hero, stats) {
+  if (VIEWAS || !ME || document.getElementById('workspace-editor')) return;
+  const account = ME;
+  const prefs = await loadWorkspacePrefs();
+  if (!trigger.isConnected || VIEWAS || ME !== account || !tok() || document.getElementById('workspace-editor')) return;
+  if (!prefs) { toast('暂时无法加载个性化设置，请重试'); return; }
+  const signature = section === 'signature';
+  const key = signature ? 'signature_image' : 'background';
+  const currentName = account.name || account.username || '';
+  const title = signature ? '编辑昵称和签名' : '卡片比例与背景';
+  const ratio = prefs.card_ratio || '16:9';
+  const presets = ['16:9', '4:3', '3:2', '21:9', '1:1'];
+  const ratioPick = presets.includes(ratio) ? ratio : 'custom';
+  const [ratioW, ratioH] = ratio.split(':');
+  const dialog = document.createElement('dialog');
+  dialog.id = 'workspace-editor';
+  dialog.className = 'workspace-editor';
+  dialog.setAttribute('aria-labelledby', 'workspace-editor-title');
+  dialog.innerHTML = `<form class="workspace-editor-form">
+    <header><h2 id="workspace-editor-title">${title}</h2><button type="button" class="btn ghost" data-close>取消</button></header>
+    ${signature ? `<label class="fld">昵称<input name="nickname" required autofocus placeholder="填写昵称"></label>
+      <label class="fld">签名<input name="signature" maxlength="80" placeholder="填写一句签名"></label>` : `
+      <label class="fld">卡片比例<select name="ratio">
+        ${presets.map(x => `<option value="${x}" ${x === ratioPick ? 'selected' : ''}>${x === '16:9' ? '16:9（默认）' : x}</option>`).join('')}
+        <option value="custom" ${ratioPick === 'custom' ? 'selected' : ''}>自定义…</option>
+      </select></label>
+      <div class="fld workspace-ratio-custom" data-ratio-custom hidden>自定义宽高比
+        <span class="workspace-ratio-inputs"><input name="rw" type="number" min="1" max="40" step="1" value="${esc(ratioW)}"> : <input name="rh" type="number" min="1" max="40" step="1" value="${esc(ratioH)}"></span>
+        <small>每边 1-40，例如 16 : 9、4 : 3。</small>
+      </div>`}
+    <div class="workspace-editor-image">
+      <div class="workspace-cover-preview">
+        <img alt="${signature ? '签名图标预览' : '背景图片预览'}" hidden>
+        <span class="workspace-cover-veil" aria-hidden="true"${signature ? ' hidden' : ''}></span>
+        <span class="workspace-cover-hint" aria-hidden="true"${signature ? ' hidden' : ''}>蒙版预览</span>
+      </div>
+      <label class="fld">${signature ? '签名图标' : '总览卡片背景'}<input type="file" accept="image/png,image/jpeg,image/webp"></label>
+      ${signature ? '' : `<label class="fld workspace-mask-fld">卡片蒙版<output data-mask-out for="wk-mask"></output>
+        <input type="range" id="wk-mask" name="mask" min="0" max="100" step="2">
+        <small>数值越大，背景图越淡、字越清楚；0 为图片原样，100 为纯纸色。</small></label>`}
+      <button type="button" class="btn ghost" data-reset>${signature ? '移除图标' : '恢复默认背景'}</button>
+    </div>
+    <p class="sub" role="status"></p><button class="btn ok" type="submit">保存</button>
+  </form>`;
+  const form = dialog.querySelector('form');
+  const preview = form.querySelector('img');
+  const fileInput = form.querySelector('input[type=file]');
+  const reset = form.querySelector('[data-reset]');
+  const feedback = form.querySelector('[role=status]');
+  const submit = form.querySelector('[type=submit]');
+  const renderImage = value => {
+    const src = workspaceImageSrc(value);
+    if (src) preview.src = src;
+    else preview.removeAttribute('src');
+    preview.hidden = !src;
+    reset.disabled = !src;
+    const box = preview.parentElement;
+    if (box) box.classList.toggle('is-empty', !src);
+  };
+  let imageChange;
+  let selection = 0;
+  renderImage(prefs[key]);
+  const veil = form.querySelector('.workspace-cover-veil');
+  const maskInput = form.elements.mask;
+  const maskOut = form.querySelector('[data-mask-out]');
+  const syncMask = () => {
+    const value = Number(maskInput.value);
+    if (maskOut) maskOut.textContent = value + '%';
+    if (veil) veil.style.opacity = String(value / 100);
+  };
+  if (maskInput) {
+    maskInput.value = String(heroMask(prefs));
+    maskInput.addEventListener('input', syncMask);
+    syncMask();
+  }
+  if (signature) {
+    form.elements.nickname.value = currentName;
+    form.elements.signature.value = prefs.signature || '';
+  } else {
+    const ratioSelect = form.elements.ratio;
+    const ratioCustom = form.querySelector('[data-ratio-custom]');
+    const syncRatio = () => { ratioCustom.hidden = ratioSelect.value !== 'custom'; };
+    ratioSelect.onchange = syncRatio;
+    syncRatio();
+  }
+  form.querySelector('[data-close]').onclick = () => dialog.close();
+  dialog.addEventListener('close', () => { dialog.remove(); trigger.focus(); });
+  fileInput.onchange = async () => {
+    const file = fileInput.files[0];
+    if (!file) return;
+    const index = ++selection;
+    submit.disabled = true;
+    feedback.textContent = '正在处理图片…';
+    try {
+      const converted = await compressWorkspaceImage(file, key);
+      if (index !== selection) return;
+      imageChange = converted;
+      renderImage(converted);
+      feedback.textContent = '';
+    } catch (error) {
+      if (index === selection) feedback.textContent = error.message || '无法打开图片';
+    } finally {
+      if (index === selection) { fileInput.value = ''; submit.disabled = false; }
+    }
+  };
+  reset.onclick = () => {
+    selection++;
+    imageChange = '';
+    fileInput.value = '';
+    feedback.textContent = '';
+    submit.disabled = false;
+    renderImage('');
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (submit.disabled || VIEWAS || ME !== account) return;
+    const updates = signature ? { signature: form.elements.signature.value } : {};
+    if (signature) {
+      const name = form.elements.nickname.value.trim();
+      if (!name || (name !== currentName && Array.from(name).length > 12)) {
+        feedback.textContent = '请填写 1 至 12 个字符的昵称。';
+        form.elements.nickname.focus();
+        return;
+      }
+      if (name !== currentName) updates.name = name;
+    }
+    if (!signature) {
+      const pick = form.elements.ratio.value;
+      let nextRatio = pick;
+      if (pick === 'custom') {
+        const w = Math.round(Number(form.elements.rw.value));
+        const h = Math.round(Number(form.elements.rh.value));
+        if (!(w >= 1 && w <= 40 && h >= 1 && h <= 40)) {
+          feedback.textContent = '自定义比例需填写 1 至 40 的整数宽和高。';
+          form.elements.rw.focus();
+          return;
+        }
+        nextRatio = `${w}:${h}`;
+      }
+      updates.card_ratio = nextRatio;
+      updates.card_mask = Number(form.elements.mask.value);
+    }
+    if (imageChange !== undefined) updates[key] = imageChange;
+    const controls = [...form.elements].filter(control => !control.disabled);
+    controls.forEach(control => { control.disabled = true; });
+    feedback.textContent = '正在保存…';
+    const cancel = event => event.preventDefault();
+    dialog.addEventListener('cancel', cancel);
+    try {
+      const result = await POST('/api/workspace', updates);
+      if (!result.ok || !result.workspace) throw new Error('保存失败，请重试');
+      if (ME !== account) { dialog.close(); return; }
+      workspacePrefs = result.workspace;
+      if (typeof result.name === 'string') account.name = result.name;
+      syncUserChip();
+      renderWorkspaceHero(hero, stats, workspacePrefs);
+      dialog.close();
+    } catch (error) {
+      feedback.textContent = error.status === 409 ? '日期已变更，请关闭后重新打开再填写。' : error.message;
+    } finally {
+      dialog.removeEventListener('cancel', cancel);
+      controls.forEach(control => { control.disabled = false; });
+    }
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function viewDashboard() {
   loading();
-  await stSettle();                 // 先把未上报的学习时长落库，卡片数字才是当下的
-  const [s, planD] = await Promise.all([API('/api/stats'), API('/api/review/plan').catch(() => null)]);
-  const enc = await API('/api/encourage').catch(() => ({ items: [] }));   // 陪伴者寄语：取不到不影响总览
-  await refreshSide();
-  const resumeBtn = (() => {
-    try {
-      const o = loadSession();
-      if (!o || o.idx >= o.queue.length) return '';
-      const left = o.queue.length - o.idx;
-      const label = MODE_LABEL[o.mode] || '练习';
-      const t = resumeAgo(o.savedAt);
-      return `<a class="btn big resume" href="#" onclick="try{resumeSession()}catch(e){console.error(e)};return false;">⏯ 继续上次刷题（${label} · 剩 ${left} 题）· 上次 ${t}</a>`;
-    } catch (e) { return ''; }
-  })();
-  const dueMod = {}; (s.due_by_module || []).forEach(d => dueMod[d.m] = d.n);
-  const mastery = s.mastery || {}; const mkeys = ['学习中', '初记', '短期', '长期', '稳固'];
-  const maxM = Math.max(1, ...mkeys.map(k => mastery[k] || 0));
+  const pendingView = app.firstElementChild;
+  const dashboardHash = location.hash;
+  await stSettle();
+  const heatmapRequest = API(DASH_HEAT_API).catch(() => null);
+  const workspace = loadWorkspacePrefs();
+  const [s, planD, enc, streak, acc] = await Promise.all([
+    API('/api/stats'),
+    API('/api/review/plan').catch(() => null),
+    VIEWAS ? { items: [] } : API('/api/encourage').catch(() => ({ items: [] })),
+    API('/api/streak').catch(() => null),
+    API('/api/accuracy/summary').catch(() => null),
+  ]);
+  if (pendingView !== app.firstElementChild || dashboardHash !== location.hash) return;
+  if (planD && planD.review_settings) REVIEW_PREFS = planD.review_settings;
+  syncDueNav(s.due_review);
+  const saved = VIEWAS ? null : loadSession();
+  const due = s.due_review > 0;
+  const resumeLabel = saved ? `继续${MODE_LABEL[saved.mode] || '练习'} · 第 ${saved.idx + 1}/${saved.queue.length} 题` : '';
+  const dueMod = new Map((s.due_by_module || []).map(row => [row.m, row.n]));
+  const mastery = s.mastery || {};
+  const mkeys = ['学习中', '初记', '短期', '长期', '稳固'];
+  const totalMastery = mkeys.reduce((a, k) => a + (mastery[k] || 0), 0);
   // 复习计划：未来逐日到期题数（服务端按 srs.due 统计）
   const PLAN_PACE = { tight: '紧凑 ×0.7', std: '标准 ×1.0', loose: '舒缓 ×1.6' };
   let planCard = '';
   if (planD) {
     const plan = planD.plan || {};
-    const fmtLocal = ts => { const x = new Date(ts); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); };
-    const d14 = [...Array(14)].map((_, i) => fmtLocal(Date.now() + i * 86400000));
-    const d30 = [...Array(30)].map((_, i) => fmtLocal(Date.now() + i * 86400000));
-    const sum = arr => arr.reduce((a, k) => a + (plan[k] || 0), 0);
-    const total = Object.values(plan).reduce((a, b) => a + b, 0);
-    const wk = sum(d14.slice(1, 8)), mo = sum(d30.slice(1, 31));
-    const rest = Math.max(0, total - mo);
-    const maxN = Math.max(1, ...d30.map(k => plan[k] || 0));
-    const dayLabel = k => { const p = k.split('-'); return +p[1] + '/' + +p[2]; };
-    planCard = `
-  <h2>📅 复习计划（按记忆曲线排期）</h2>
-  <div class="card">
-    <div class="row plan-chips">
-      <span class="tag learning">今天 ${planD.today} 题</span>
-      <span class="tag">明天 ${plan[d14[1]] || 0} 题</span>
-      <span class="tag">后天 ${plan[d14[2]] || 0} 题</span>
-      <span class="tag">7 天内合计 ${wk} 题</span>
-      <span class="tag">30 天内合计 ${mo} 题</span>
-      ${rest ? `<span class="tag">30 天后还有 ${rest} 题</span>` : ''}
+    const days = Array.from({ length: 31 }, (_, i) => dashboardLocalDay(i));
+    const future = days.slice(1);
+    const sum = dates => dates.reduce((count, day) => count + (plan[day] || 0), 0);
+    const wk = sum(future.slice(0, 7));
+    const mo = sum(future);
+    const rest = Math.max(0, sum(Object.keys(plan)) - mo);
+    const maxN = Math.max(1, ...future.map(day => plan[day] || 0));
+    planCard = `<div class="folio-chart-total"><strong>${mo.toLocaleString()}<small>道</small></strong><span>前 7 天 ${wk.toLocaleString()} 道</span></div>
+    <div class="folio-chart-plot${mo ? '' : ' is-empty'}">
+      ${mo ? '' : '<span class="folio-chart-empty">未来 30 天暂无到期题</span>'}
+      <div class="chart-wrap" role="img" aria-label="未来 30 天 ${mo} 道到期题，其中明天 ${plan[days[1]] || 0} 道，前 7 天 ${wk} 道">
+        <div class="chart">${future.map((day, index) => {
+          const count = plan[day] || 0;
+          const height = count ? Math.max(3, count / maxN * 100) : 2;
+          return `<span class="cbar${count ? ' has-value' : ''}${index < 7 ? ' is-near' : ''}" title="${day}：${count} 道"><i style="height:${height}%"></i></span>`;
+        }).join('')}</div>
+        <div class="chart-axis"><span>明天</span><span>第 10 天</span><span>第 20 天</span><span>第 30 天</span></div>
+      </div>
     </div>
-    <p class="sub" style="margin:0 0 8px">每日预计复习量（未来 30 天逐日分开，悬停看具体日期）</p>
-    <div class="plan-bars">
-      ${d30.map((k, i) => {
-      const n = plan[k] || 0;
-      const h = n ? Math.max(i === 0 ? 8 : 12, Math.round(n / maxN * 76)) : 3;
-      return `<div class="plan-col" title="${k}：${n} 题"><b>${n || ''}</b><i style="height:${h}%" class="${i === 0 ? 'today' : ''}"></i><span>${i === 0 ? '今' : i === 1 ? '明' : i === 2 ? '后' : dayLabel(k)}</span></div>`;
-    }).join('')}
-    </div>
-    <p class="sub" style="margin:10px 0 0">复习节奏：${PLAN_PACE[planD.pacing] || '标准 ×1.0'} · 可在「设置 → 复习节奏」调整；掌握越牢间隔拉得越长</p>
-  </div>`;
+    <p class="plan-note">复习节奏 · ${PLAN_PACE[planD.pacing] || '标准 ×1.0'}${rest ? ` · 30 天后 ${rest} 道` : ''}</p>`;
   }
+  const date = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }).format(new Date());
+  const reviewSettings = planD?.review_settings || REVIEW_PREFS;
+  const goal = streak?.goal || 0;
+  // 「今日目标」只算新题：目标填 120 指的是新题 120 道，复习量单独由复习目标衡量。
+  const newToday = Math.max(0, Number(s.new_today ?? s.studied_today) || 0);
+  const reviewToday = Math.max(0, Number(s.review_today ?? planD?.completed_today) || 0);
+  const progress = goal ? Math.min(100, Math.round(newToday / goal * 100)) : 0;
+  const reviewGoal = Math.max(0, Number(reviewSettings.daily_limit) || 0);
+  const reviewProgress = reviewGoal ? Math.min(100, Math.round(reviewToday / reviewGoal * 100)) : 0;
   app.innerHTML = `
-  <h1>总览面板</h1><p class="sub">共 ${BOOT.total.toLocaleString()} 道行测真题 · 逐题深度标注 · 按记忆曲线安排复习</p>
-  ${encHtml(enc.items)}
-  <div class="grid g4">
-    <div class="card kpi warn"><div class="n">${s.due_review}</div><div class="l">🔔 今日待复习</div></div>
-    <div class="card kpi brand"><div class="n">${s.new.toLocaleString()}</div><div class="l">✨ 未学新题</div></div>
-    <a class="card kpi ok kpi-link" href="#/today" title="点开按组回看今天练过的每一道题，含先答后对交卷时的选择"><div class="n">${s.studied_today}</div><div class="l">✅ 今日已练习</div><div class="kpi-more">按组回溯 →</div></a>
-    <div class="card kpi purple"><div class="n">${s.learned.toLocaleString()}</div><div class="l">📈 已纳入复习</div></div>
-  </div>
-  <div class="grid g4" style="margin-top:16px">
-    <a class="card kpi" href="#/wrongbook" style="text-decoration:none"><div class="n" style="color:var(--bad)">${s.wrong}</div><div class="l">📕 错题本</div></a>
-    <a class="card kpi" href="#/favorites" style="text-decoration:none"><div class="n" style="color:var(--purple)">${s.fav}</div><div class="l">⭐ 我的收藏</div></a>
-    <div class="card kpi brand time" title="今日学习时长 = 做题 + 看解析 + 复习：${durText(s.today_ms)}"><div class="n">${durHtml(s.today_ms)}</div><div class="l">⏱️ 今日学习时长</div>${tpLine(s.today_parts, s.today_ms)}</div>
-    <a class="card kpi purple time" href="#/stats" style="text-decoration:none" title="累计学习时长（做题 + 看解析 + 复习）：${durText(s.total_ms)}"><div class="n">${durHtml(s.total_ms)}</div><div class="l">⏳ 总学习时长</div>${tpLine(s.total_parts, s.total_ms)}</a>
-  </div>
-  <div class="center" style="padding:24px">
-    ${resumeBtn}
-    ${VIEWAS ? `<div class="ro-hint">👁 <b>${esc(VIEWAS_NAME || '对方')}</b> 的答题与复习入口已收起 —— 查看视角只读，需要时请他本人操作</div>` : ''}
-    <div class="row">
-      ${VIEWAS ? '' : `<a class="btn big ok" href="#/review">开始复习到期 (${s.due_review})</a>
-      <a class="btn big" href="#/study">练习新题</a>`}
-      <a class="btn big ghost" href="#/browse">浏览真题库</a>
-      <a class="btn big ghost" href="#/kadian">考点导航</a>
-      ${VIEWAS ? '' : `<a class="btn big ghost" href="#/materials">材料组题</a>
-      <a class="btn big ghost" href="#/doubts">疑点复核</a>`}
-    </div>
-  </div>
-  <h2>各模块进度</h2>
-  <div class="grid g2">
-    ${s.by_module.map(m => {
-      const pct = Math.round(m.learned / m.total * 100);
-      return `<div class="card"><div class="row" style="justify-content:space-between">
-        <b>${esc(m.m)}</b><span class="tag">已学 ${m.learned}/${m.total} (${pct}%)</span></div>
-        <div class="bar"><i style="width:${pct}%"></i></div>
-        <div class="sub" style="margin:8px 0 0">今日待复习：${dueMod[m.m] || 0}</div>
-        ${VIEWAS ? '' : `<div class="row" style="margin-top:12px">
-          <a class="btn ghost" href="#/study?module=${encodeURIComponent(m.m)}">练习该模块</a></div>`}
-      </div>`;
-    }).join('')}
-  </div>
-  ${planCard}
-  <h2>掌握度分布（按复习间隔）</h2>
-  <div class="card">
-    ${mkeys.map(k => `<div class="row" style="justify-content:space-between;margin:6px 0">
-      <span>${k}</span><span><b>${(mastery[k] || 0).toLocaleString()}</b>
-      <span style="display:inline-block;vertical-align:middle;width:180px;height:8px;background:var(--panel2);border-radius:9px;margin-left:10px">
-      <span style="display:block;height:100%;width:${(mastery[k] || 0) / maxM * 100}%;background:linear-gradient(90deg,var(--brand),var(--purple));border-radius:9px"></span></span></span>
-    </div>`).join('')}
-  </div>
-  <div class="footer">SM-2 间隔重复 · 忘记/困难/一般/熟悉 四档自评 · 图片全程离线</div>`;
+    <div class="dash folio">
+      <section class="folio-study${VIEWAS ? ' is-readonly' : ''}" aria-labelledby="dash-start-title">
+        <img class="folio-custom-cover" alt="" hidden>
+        <header class="folio-study-head">
+          <p class="folio-study-date">${date}${VIEWAS ? ` · 正在查看 ${esc(VIEWAS_NAME || '对方')}` : ''}</p>
+          <div class="folio-study-links">
+            ${VIEWAS ? '' : (saved ? `<button type="button" class="folio-study-link folio-resume-link" id="folio-resume">${uiIcon('play')} ${esc(resumeLabel)}</button>` : '')}
+            ${VIEWAS ? '' : `<button type="button" class="folio-study-link folio-personalize-link" id="folio-personalize" aria-label="时长与背景设置" title="时长与背景设置">${uiIcon('settings')}</button>`}
+          </div>
+        </header>
+        <div class="folio-study-metrics">
+          <div class="folio-study-main">
+            <div class="folio-time-strip" title="今日答题、复习与看解析分别用的时间">${timeStripHtml(s)}</div>
+            <div class="folio-study-goals">
+              <div class="folio-goal-labels">
+                <span>今日目标 <b>${goal ? `${newToday.toLocaleString()} / ${goal.toLocaleString()}` : `${newToday.toLocaleString()} 题`}</b></span>
+                <span>复习目标 <b>${reviewGoal === 0 ? '未设置' : `${reviewToday} / ${reviewGoal}`}</b><small> · 待复习 ${s.due_review.toLocaleString()} 题</small></span>
+              </div>
+              <div class="folio-goal-bars">
+                ${goal ? `<div class="folio-goal-bar" role="progressbar" aria-label="今日新题目标进度" aria-valuenow="${progress}" aria-valuetext="${newToday} / ${goal} 题"><i style="width:${progress}%"></i></div>` : '<span></span>'}
+                ${reviewGoal ? `<div class="folio-goal-bar" role="progressbar" aria-label="复习目标进度" aria-valuenow="${reviewProgress}" aria-valuetext="${reviewToday} / ${reviewGoal} 题"><i style="width:${reviewProgress}%"></i></div>` : '<span></span>'}
+              </div>
+            </div>
+          </div>
+          <div class="folio-study-figures">
+            <a class="folio-study-metric is-action" href="#/study?mode=new">
+              <span>已学习</span>
+              <strong>${newToday.toLocaleString()}<small> 题</small></strong>
+              <em class="folio-metric-note">今日 · 累计 ${s.learned.toLocaleString()} 题</em>
+            </a>
+            <a class="folio-study-metric is-action" href="#/review">
+              <span>待复习 · ${s.due_review.toLocaleString()} 题</span>
+              <strong>${reviewToday.toLocaleString()}<small> 题</small></strong>
+              <em class="folio-metric-note">今日复习 · 累计 ${(s.review_total || 0).toLocaleString()} 次</em>
+            </a>
+          </div>
+        </div>
+        <div class="folio-hero-acc" id="folio-accuracy">${heroAccuracyHtml(acc)}</div>
+      </section>
+      <div class="folio-workgrid">
+        <section class="folio-widget folio-heat" aria-labelledby="folio-heat-title">
+          <div class="folio-panel-head"><h2 id="folio-heat-title">练习热力图</h2><span>近 180 天${streak?.current ? ` · 连练 ${streak.current} 天` : ''}</span></div>
+          <div class="folio-heat-body" aria-busy="true"><p class="folio-chart-message">正在加载练习热力图…</p></div>
+        </section>
+        <section class="folio-widget dash-plan" aria-labelledby="folio-plan-title">
+          <div class="folio-panel-head"><h2 id="folio-plan-title">复习计划</h2><span>未来 30 天</span></div>
+          ${planCard || '<p class="folio-chart-message">暂时无法加载复习计划。</p>'}
+        </section>
+        <section class="folio-widget dash-mastery" aria-labelledby="folio-mastery-title">
+          <div class="folio-panel-head"><h2 id="folio-mastery-title">掌握度</h2><span>${totalMastery.toLocaleString()} 道</span></div>
+          <div class="mstack" aria-hidden="true">${mkeys.map((name, i) => mastery[name] ? `<span class="mseg s${i + 1}" style="flex-grow:${mastery[name]}"></span>` : '').join('')}</div>
+          <ul class="dash-legend">${mkeys.map((name, i) => `<li><i class="mseg s${i + 1}" aria-hidden="true"></i>${name}<strong>${(mastery[name] || 0).toLocaleString()}</strong></li>`).join('')}</ul>
+        </section>
+        <section class="folio-widget folio-modules" aria-labelledby="folio-modules-title">
+          <div class="folio-panel-head"><h2 id="folio-modules-title">模块进度</h2><span>${s.learned.toLocaleString()} 道已纳入复习</span></div>
+          <div class="dash-modules">
+            ${(s.by_module || []).map(m => {
+              const percent = m.total ? Math.round(m.learned / m.total * 100) : 0;
+              // 三行结构：模块名一行，数量与待复习一行左右分离，进度条单独一行
+              return `<div class="dash-module">
+                <strong class="dash-module-name">${esc(m.m)}</strong>
+                <div class="dash-module-meta"><span>${m.learned.toLocaleString()} / ${m.total.toLocaleString()}</span><small>待复习 ${dueMod.get(m.m) || 0} 道</small></div>
+                <div class="dash-track" role="progressbar" aria-label="${esc(m.m)}学习进度" aria-valuenow="${percent}"><i style="width:${percent}%"></i></div>
+              </div>`;
+            }).join('') || '<p class="folio-chart-message">暂无模块进度。</p>'}
+          </div>
+        </section>
+        <section class="folio-widget folio-totals" aria-labelledby="folio-totals-title">
+          <div class="folio-panel-head"><h2 id="folio-totals-title">累计学习</h2></div>
+          <div class="folio-totals-time">
+            <div><span>累计时长</span><strong>${durHtml(s.total_ms)}</strong></div>
+            ${tpLine(s.total_parts, s.total_ms)}
+          </div>
+          <div class="dash-library-metrics">
+            <div><span>已纳入复习</span><strong>${s.learned.toLocaleString()}</strong></div>
+            <a href="#/bank"><span>未学新题 ${uiIcon('arrow')}</span><strong>${s.new.toLocaleString()}</strong></a>
+            <a href="#/wrongbook"><span>错题 ${uiIcon('arrow')}</span><strong>${s.wrong.toLocaleString()}</strong></a>
+            <a href="#/favorites"><span>收藏 ${uiIcon('arrow')}</span><strong>${s.fav.toLocaleString()}</strong></a>
+          </div>
+        </section>
+      </div>
+      ${encHtml(enc.items)}
+      <section class="folio-widget folio-weak" aria-labelledby="folio-weak-title">
+        <div class="folio-panel-head"><h2 id="folio-weak-title">薄弱考点</h2></div>
+        <div class="folio-weak-list" aria-live="polite"></div>
+      </section>
+    </div>`;
+  const hero = app.querySelector('.folio-study');
+  hero._kgAcc = acc;
+  workspace.then(prefs => {
+    if (hero.isConnected && !VIEWAS) renderWorkspaceHero(hero, s, prefs);
+  });
+  const personalize = hero.querySelector('#folio-personalize');
+  if (personalize) personalize.onclick = () => openWorkspaceEditor('overview', personalize, hero, s);
+  const resume = app.querySelector('#folio-resume');
+  if (resume) resume.onclick = () => loadSession() ? resumeSession() : nav();
+  bindDashboardHeatmap(app.querySelector('.folio-heat-body'), heatmapRequest);
+  hubLoad(app.querySelector('.folio-weak-list'), () => API('/api/weak'), weak =>
+    (weak.rows || []).slice(0, 12).map(r => `<a class="folio-weak-item" href="#/browse?kadian=${encodeURIComponent(r.kd)}">
+      <div><b>${esc((r.kd || '').split('/').pop())}</b><small>${esc(r.m)} · 做过 ${r.seen} · 对 ${r.c || 0} · 错 ${r.w || 0} · 遗忘 ${r.lp || 0}</small></div>
+      <strong aria-label="正确率 ${r.acc}%">${r.acc}%</strong>
+    </a>`).join('') || '<p class="folio-chart-message">暂无薄弱考点。</p>');
+}
+
+/* ---------- review setup ---------- */
+function viewReviewSetup() {
+  app.innerHTML = `<div class="folio workspace study-work">
+    ${workspaceHead('开始复习', '按每日复习目标持续处理到期题，达标后仍可继续。', '#/', '总览')}
+    <section class="card review-start-card">
+      <h2>复习方式</h2>
+      <p class="sub">完整复习会持续加载今天到期的题，直到全部处理完；每日复习目标只用来衡量进度，完成目标后仍可继续复习。按时长复习会在时间结束时停止，并显示已复习题数；未完成的题仍保留在复习计划中。</p>
+      <div class="review-start-actions">
+        <button class="btn ok" id="review-full-start">完整复习到期题 ${uiIcon('arrow')}</button>
+        <label class="fld review-duration-field">按时长复习
+          <select id="review-duration"><option value="30">30 分钟</option><option value="45">45 分钟</option><option value="60" selected>60 分钟</option><option value="90">90 分钟</option><option value="120">120 分钟</option></select>
+        </label>
+        <button class="btn" id="review-timed-start">开始计时复习 ${uiIcon('arrow')}</button>
+      </div>
+      <p class="sub" id="review-plan-note">每日复习目标与四档间隔可在设置页调整。</p>
+    </section>
+  </div>`;
+  const begin = minutes => startSession({ mode: 'review', size: 500, reviewMinutes: minutes || 0 });
+  document.getElementById('review-full-start').onclick = () => begin(0);
+  document.getElementById('review-timed-start').onclick = () => begin(+document.getElementById('review-duration').value || 60);
+  API('/api/review/plan').then(plan => {
+    const note = document.getElementById('review-plan-note');
+    if (!note) return;
+    const settings = plan.review_settings || REVIEW_PREFS;
+    REVIEW_PREFS = settings;
+    note.textContent = `今日待复习 ${Number(plan.today || 0).toLocaleString()} 题 · 今日目标 ${Number(plan.completed_today || 0).toLocaleString()} / ${Number(settings.daily_limit).toLocaleString()} 题（达标后仍可继续）`;
+  }).catch(() => {});
 }
 
 /* ---------- study setup ---------- */
 function viewStudy() {
   const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  const practiceMode = q.get('mode') === 'new' ? 'new' : 'mix';
   const msel = q.get('module') || '';
   const csel = q.get('category') || '';
   const ksel = q.get('kadian') || '';
+  const banksel = q.get('bank') || '';
+  const bankInfo = (BOOT.qbanks || []).find(b => b.id === banksel);
   const moduleLabel = msel ? (BOOT.modules.find(m=>m.module===msel)?.module || msel) : '全部';
   const categoryLabel = csel || '全部大类';
   app.innerHTML = `
-  <h1>练习新题</h1><p class="sub">选择范围后开始，系统按记忆曲线自动排入复习计划</p>
-  ${ksel ? `<div class="askmodel" style="margin-bottom:14px">🎯 锁定考点：<b>${esc(ksel.split('/').pop())}</b> · <a class="linkback" href="#/study">清除筛选</a></div>` : ''}
-  <div class="card" style="max-width:640px">
+  <div class="folio workspace study-work">
+  ${workspaceHead(practiceMode === 'new' ? '练习新题' : '开始练习', practiceMode === 'new' ? '本组只抽取未学的新题。' : '按模块、大类或考点选题。', practiceMode === 'new' ? '#/' : '#/learn', practiceMode === 'new' ? '总览' : '学习')}
+  ${ksel ? `<div class="askmodel" style="margin-bottom:14px">锁定考点：<b>${esc(ksel.split('/').pop())}</b> · <a class="linkback" href="${practiceMode === 'new' ? '#/study?mode=new' : '#/study'}">清除筛选</a></div>` : ''}
+  ${banksel ? `<div class="askmodel" style="margin-bottom:14px">题库范围：<b>${esc(bankInfo ? bankInfo.name : banksel)}</b> · <a class="linkback" href="#/study?mode=new">改回全部题库</a></div>` : ''}
+  <div class="study-work-grid">
+  <section class="card study-config">
+    <h2>练习设置</h2>
     <div class="filters">
+      ${practiceMode === 'new' ? `<label class="fld">题库范围<select id="s-bank">
+        <option value="">全部题库</option>
+        ${(BOOT.qbanks || []).map(b => `<option value="${esc(b.id)}" ${b.id === banksel ? 'selected' : ''}>${esc(b.name)}（${b.total}）</option>`).join('')}
+      </select></label>` : ''}
       <div class="fld">模块<div class="study-picker" id="module-picker">
         <button class="study-picker-trigger" type="button" aria-expanded="false">${esc(moduleLabel)} <span>▾</span></button>
         <div class="study-picker-menu" role="listbox"><button type="button" class="study-picker-option ${!msel?'selected':''}" data-value="">全部</button>${BOOT.modules.map(m=>`<button type="button" class="study-picker-option ${m.module===msel?'selected':''}" data-value="${esc(m.module)}">${esc(m.module)} (${m.n})</button>`).join('')}</div>
@@ -600,22 +1186,21 @@ function viewStudy() {
         <span class="sub" style="margin:0">题 · 每组抽题数量，与「每日目标」分开设置</span>
       </div>
     </div>
-    <div class="row"><button class="btn big ok" id="s-go">开始练习 →</button></div>
-    <p class="sub" style="margin:14px 0 0">答错/忘记的题目会按记忆曲线更频繁地回来。答题模式也可在「设置」中修改；复习到期模式可以直接点选项作答（答对自动进入下一题并记为「一般」），也可以凭回忆直接自评。</p>
-  </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">⏱ 单题限时训练（可选）</h2>
-    <div class="row" style="justify-content:space-between;margin-bottom:10px">
-      <span>开启后每题倒计时，超时自动记为「超时答错」并进入错题本</span>
-      <label class="switch"><input type="checkbox" id="s-limit" ${LIMIT_ON ? 'checked' : ''}><span class="slider"></span></label>
+    <div class="study-start"><button class="btn big ok" id="s-go">开始练习 ${uiIcon('arrow')}</button></div>
+  </section>
+  <section class="card study-limit">
+    <div class="study-limit-head"><h2>单题限时</h2>
+      <label class="switch"><input type="checkbox" id="s-limit" aria-label="开启单题限时" ${LIMIT_ON ? 'checked' : ''}><span class="slider"></span></label>
     </div>
+    <p class="sub">开启后每题倒计时，超时按答错记录。</p>
     <div id="s-limit-box" style="${LIMIT_ON ? '' : 'display:none'}">
       <div class="grid g3">
         ${Object.entries(loadLimits()).map(([m, sec]) => `<label class="fld">${esc(m)}<input type="number" min="5" max="600" value="${sec}" data-mod="${esc(m)}" class="s-lim"></label>`).join('')}
       </div>
-      <p class="sub" style="margin:10px 0 0">单位：秒。建议：言语45 / 判断40 / 数量90 / 资料60 / 常识30。</p>
+      <p class="sub" style="margin:10px 0 0">每题用时，单位为秒。</p>
     </div>
-  </div>`;
+  </section>
+  </div></div>`;
   let selectedModule = msel, selectedCategory = csel;
   const renderCategoryPicker = () => {
     const picker=document.getElementById('category-picker');
@@ -657,6 +1242,7 @@ function viewStudy() {
     if (box) box.style.display = sLimit.checked ? '' : 'none';
   };
   document.getElementById('s-go').onclick = () => {
+    if (practiceMode === 'new' && loadSession() && !confirm('开始新一组后，将替换当前可续做的进度。继续吗？')) return;
     const on = sLimit ? sLimit.checked : false;
     const limits = {};
     document.querySelectorAll('.s-lim').forEach(i => { limits[i.dataset.mod] = Math.max(5, +i.value || 30); });
@@ -666,7 +1252,8 @@ function viewStudy() {
     const size = saveSessionSize(sizeEl ? sizeEl.value : loadSessionSize());
     if (sizeEl) sizeEl.value = size;
     startSession({
-      mode: 'mix', module: selectedModule, category: selectedCategory,
+      mode: practiceMode, module: selectedModule, category: selectedCategory,
+      bank: practiceMode === 'new' ? (document.getElementById('s-bank')?.value || '') : '',
       kadian: document.getElementById('s-kd').value.trim(),
       limitOn: on, limits, answerMode: getAnswerMode(), size,
     });
@@ -687,6 +1274,7 @@ function practiceScope(cfg) {
     if (cfg.category) parts.push(cfg.category);
   }
   if (cfg.ref) parts.push('材料组题');
+  if (cfg.bank) parts.push((BOOT.qbanks || []).find(b => b.id === cfg.bank)?.name || cfg.bank);
   return parts.join(' / ') || '全部模块';
 }
 function ensureGid(S) {
@@ -738,7 +1326,8 @@ async function startSession(cfg) {
   if (VIEWAS) { toast('查看视角下不能答题，请先退出查看'); return; }
   loading('拉取题目…');
   const p = new URLSearchParams();
-  p.set('mode', cfg.mode); p.set('size', String(cfg.size || loadSessionSize()));
+  p.set('mode', cfg.mode); p.set('size', String(cfg.size || (cfg.mode === 'review' ? 500 : loadSessionSize())));
+  if (cfg.mode === 'review') p.set('timed', cfg.reviewMinutes ? '1' : '0');
   // 「已做过的题」这个缓存只用来避免新题重复；错题重练 / 复习到期 / 收藏练习本来就是「再做一遍」，
   // 带上它会把刚练过的题全部排除掉，表现为「今天做过的错题/复习一题都抽不到」。
   // 且只发最近 500 个（服务端上限也是 500）：本地缓存最多 800 条，全塞进 query string 会让请求行
@@ -748,6 +1337,7 @@ async function startSession(cfg) {
   if (cfg.category) p.set('category', cfg.category);
   if (cfg.kadian) p.set('kadian', cfg.kadian);
   if (cfg.year) p.set('year', cfg.year);
+  if (cfg.bank) p.set('bank', cfg.bank);
   if (cfg.ref) p.set('ref', cfg.ref);
   if (cfg.ids && cfg.ids.length) p.set('ids', cfg.ids.slice(0, 200).join(','));   // 服务端同样只取 200
   // 模拟考试：卷子由服务端组（整卷 / 按国考省考规则混合），题量不受 size 限制
@@ -770,9 +1360,10 @@ async function startSession(cfg) {
     if (!retried) return fatal(e);
     res = retried;
   }
+  if (res.review_settings) REVIEW_PREFS = res.review_settings;
   if (!res.cards.length) {
     const emptyMsg = {
-      review: ['没有到期需要复习的题目', '今天做过的题已经按记忆曲线排到后面了。想现在再过一遍，点下面的按钮。'],
+      review: ['没有到期需要复习的题目', '今天到期的题都已经处理完了，明天再来的题会按记忆曲线排好。可以先练新题。'],
       wrong: ['错题本里没有待重练的题', '答错或自评「忘记/困难」的题会回到待重练；也可以把今天答错的再练一遍。'],
       wrongredo: ['错题本里没有待重练的题', '答错或自评「忘记/困难」的题会回到待重练；都掌握了的题不再重复。'],
       fav: ['还没有收藏任何题目', '练习时在答案页点「⭐ 收藏」即可加入。'],
@@ -783,7 +1374,7 @@ async function startSession(cfg) {
       <h2>${emptyMsg[0]}</h2><p>${emptyMsg[1]}</p>
       <div class="row">
         ${TODAY_REDO[cfg.mode] ? `<button class="btn ok" id="redo-today" data-kind="${TODAY_REDO[cfg.mode][0]}">${TODAY_REDO[cfg.mode][1]}</button>` : ''}
-        <a class="btn ${TODAY_REDO[cfg.mode] ? 'ghost' : ''}" href="#/study">练习新题</a>
+        <a class="btn ${TODAY_REDO[cfg.mode] ? 'ghost' : ''}" href="#/study?mode=new">先练新题</a>
         <a class="btn ghost" href="#/">返回总览</a>
       </div>
       <p class="sub" id="redo-today-tip" style="margin:14px 0 0"></p></div>`;
@@ -817,6 +1408,9 @@ async function startSession(cfg) {
     gid: cfg.gid || '',
     examMeta,
     examDeadline: examMeta ? Date.now() + Math.max(5, +examMeta.minutes || 120) * 60000 : 0,
+    reviewDurationMs: cfg.mode === 'review' && cfg.reviewMinutes ? Math.max(1, +cfg.reviewMinutes) * 60000 : 0,
+    reviewCount: 0, reviewPoolDone: false, reviewEnded: false,
+    reviewCounted: new Set(),
   };
   addSeen(res.cards.map(c => c.qid));
   renderCard();
@@ -860,19 +1454,20 @@ function renderCard() {
   const isExam = S.mode === 'exam';
   const ppLabel = isExam ? `模拟考试 · ${esc((S.examMeta || {}).title || '')}` : (MODE_LABEL[S.mode] || '练习');
   const ppTxt = isRev(S)
-    ? `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; <span id="pp-stat">已评 <b>${revN}</b> / ${S.queue.length}</span>`
+    ? (S.reviewDurationMs ? `<span id="pp-stat">已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b> 题</span>` : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; <span id="pp-stat">已评 <b>${revN}</b> / ${S.queue.length}</span>`)
     : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; ${ppLabel} &nbsp;·&nbsp; <span id="pp-stat">${ppStat}</span>`;
   app.innerHTML = `
-  <div class="progress${isRev(S) ? ' rev-progress' : ''}"><div class="pp-main"><span id="pp-txt">${ppTxt}</span>
-    <div class="pbar"><i id="pp-bar" style="width:${doneN / S.queue.length * 100}%"></i></div></div>
+  <div class="progress session-progress${isRev(S) ? ' rev-progress' : ''}${S.reviewDurationMs ? ' timed-review' : ''}"><div class="pp-main"><span id="pp-txt">${ppTxt}</span>
+    ${S.reviewDurationMs ? '' : `<div class="pbar"><i id="pp-bar" style="width:${doneN / S.queue.length * 100}%"></i></div>`}</div>
     <div class="pp-side">
       ${isRev(S) ? `<div class="rev-nav">
         <button class="pp-home" id="rev-prev" type="button" title="上一题（←）：回到做过的题，可改掌握程度" ${S.idx === 0 ? 'disabled' : ''}>←<span class="pp-lbl"> 上一题</span></button>
         <button class="pp-home rev-next" id="rev-next" type="button" title="下一题（→）：没选掌握程度的题会留着，回来还能评">→<span class="pp-lbl"> 下一题</span></button>
       </div>` : ''}
       <button class="pp-home" id="pp-back" type="button" title="暂时退出：本组进度已保存，回总览点「继续上次刷题」可接着做">⏸<span class="pp-lbl"> 暂时退出</span></button>
-      <button class="pp-home pp-quit" id="pp-quit" type="button" title="放弃本组：结束并删除这组记录，不再出现在今日回溯">✕<span class="pp-lbl"> 放弃</span></button>
+      <button class="pp-home pp-quit" id="pp-quit" type="button" title="放弃本组：结束练习，回溯保留已放弃记录">✕<span class="pp-lbl"> 放弃</span></button>
       ${isExam ? `<button class="exam-left" id="exam-left-box" type="button" title="模考剩余时间：到时自动交卷"><b id="exam-left">--:--</b><small>剩余</small></button>` : ''}
+      ${isRev(S) && S.reviewDurationMs ? `<button class="exam-left" id="review-left-box" type="button" title="复习计时：到时结束本轮"><b id="review-left">--:--</b><small>剩余</small></button>` : ''}
       <button class="qtimer" id="qtimer" type="button" title="左键单击这里可暂停计时"><span id="qt-icon" aria-hidden="true">⏱</span><b id="qt-now">0:00</b><small>/ <span id="qt-all">0:00</span></small><span class="qt-hint" id="qt-hint"></span></button>
       <div id="ctime-box"></div>
     </div></div>
@@ -911,7 +1506,7 @@ function renderCard() {
     <span class="tag">${esc(c.module)}/${esc(c.category)}</span>
     <span class="tag">${esc(c.region || '?')} ${esc(c.year || '')}</span>
     <span class="tag" title="${esc(c.kadian || c.bank_label || '')}">${esc(((c.kadian || c.bank_label || '')).split('/').pop().slice(0, 22))}</span>
-    <button class="qtool ${S.marked.has(c.id) ? 'on' : ''}" id="t-mark" title="临时标记本题（仅本组有效，便于复盘）">⚑ ${S.marked.has(c.id) ? '已标记' : '标记'}</button>
+    <button class="qtool ${c.fav ? 'on' : ''}" id="t-mark" title="收藏后可在个人收藏中查看">${c.fav ? '★ 已收藏' : '☆ 收藏'}</button>
     <button class="qtool qtool-drop" id="t-drop" title="丢弃本题：不再出现在练习中，可在「真题浏览 → 已丢弃」里找回">🚫 丢弃</button>
     <a class="linkback" href="#/detail?id=${c.id}">查看完整标注</a>
     ${c.verified ? `<span class="tag vbadge" title="该题答案已经过联网权威来源核实，可信">✅ 已联网复核</span>` : ''}
@@ -946,15 +1541,17 @@ function renderCard() {
   initUnderline();                    // 框选划线：容器就位后把本次答题里的划线复原
   renderOptions();
   if (isRev(S)) bindRevSheet(document.getElementById('rev-deck'));   // 顶部答题卡：点题号跳题
-  // 功能3：临时标记按钮（就地切换，不重渲染以免丢失已揭示答案）
+  // 原临时标记入口统一作为收藏，所有练习页面使用同一份收藏数据。
   const mb = document.getElementById('t-mark');
-  if (mb) mb.onclick = (e) => {
-    const on = S.marked.has(c.id);
-    if (on) S.marked.delete(c.id); else S.marked.add(c.id);
-    e.currentTarget.classList.toggle('on', !on);
-    e.currentTarget.textContent = on ? '⚑ 标记' : '⚑ 已标记';
-    if (isDeferred(S)) renderDeferredAct();   // 答题卡上的「⚑ 已标记 n」要跟着变
-    else ulToast(on ? '已取消标记' : '已标记 · 本组结束后可在报告里复盘');
+  if (mb) mb.onclick = async (event) => {
+    const on = !c.fav;
+    try {
+      await POST('/api/fav', { id: c.id, on });
+      c.fav = on ? 1 : 0;
+      event.currentTarget.classList.toggle('on', on);
+      event.currentTarget.textContent = on ? '★ 已收藏' : '☆ 收藏';
+      refreshSide();
+    } catch (error) { toast('收藏失败：' + (error.message || error)); }
   };
   // 功能2：单题限时倒计时
   const answerable = !isRev(S);
@@ -968,6 +1565,7 @@ function renderCard() {
   }
   startClock();
   if (isExam) startExamCountdown();
+  if (isRev(S) && S.reviewDurationMs) startReviewCountdown();
   if (revNeedFull) revFetchFull(S, revNeedFull);
 }
 
@@ -997,6 +1595,45 @@ function startExamCountdown() {
 function stopExamCountdown() {
   if (EXAM_TIMER) { clearInterval(EXAM_TIMER); EXAM_TIMER = null; }
 }
+let REVIEW_TIMER = null;
+function startReviewCountdown() {
+  if (REVIEW_TIMER) { clearInterval(REVIEW_TIMER); REVIEW_TIMER = null; }
+  const S = state.session;
+  if (!S || !isRev(S) || !S.reviewDurationMs || S.reviewEnded) return;
+  if (!S.reviewStartedAt) S.reviewStartedAt = Date.now();
+  const tick = () => {
+    if (state.session !== S || S.reviewEnded) { clearInterval(REVIEW_TIMER); REVIEW_TIMER = null; return; }
+    const el = document.getElementById('review-left');
+    if (!el) { clearInterval(REVIEW_TIMER); REVIEW_TIMER = null; return; }
+    if (S._grading || S._revPicking) { el.textContent = fmtClock(Math.max(0, S.reviewDurationMs - allElapsed(S))); return; }
+    const left = Math.max(0, S.reviewDurationMs - allElapsed(S));
+    el.textContent = fmtClock(left);
+    el.parentElement.classList.toggle('low', left <= 5 * 60000);
+    if (left <= 0) {
+      clearInterval(REVIEW_TIMER); REVIEW_TIMER = null;
+      if (S._grading || S._revPicking) { REVIEW_TIMER = setInterval(tick, 250); return; }
+      finishTimedReview(S);
+    }
+  };
+  tick();
+  REVIEW_TIMER = setInterval(tick, 1000);
+}
+function stopReviewCountdown() {
+  if (REVIEW_TIMER) { clearInterval(REVIEW_TIMER); REVIEW_TIMER = null; }
+}
+async function finishTimedReview(S, poolDone) {
+  if (!S || state.session !== S || S.reviewEnded) return;
+  if (S._grading || S._revPicking) { setTimeout(() => finishTimedReview(S, poolDone), 250); return; }
+  S.reviewEnded = true;
+  stopReviewCountdown();
+  await revSettleCurrent();
+  await endPractice(S);
+  app.innerHTML = `<div class="empty" id="session-done"><div class="big">⏱</div>
+    <h2>${poolDone ? '今日到期题已复习完' : '本轮计时复习结束'}</h2><p>已复习 ${Math.max(0, +S.reviewCount || 0)} 题（已评分）。${poolDone ? '今天没有剩余的到期题。' : '尚未处理的到期题仍保留在复习计划中。'}</p>
+    <div class="row"><a class="btn ok" href="#/review">继续复习</a><a class="btn ghost" href="#/">返回总览</a></div></div>`;
+  clockPause(S); stopClock();
+  if (poolDone) clearSession(); else saveSession();
+}
 
 /* 复习跳回一道已展开解析的题：本地没有完整卡片（刷新过 / 快照里不存解析）就补取一次再渲染。
    取不到就停在「回忆阶段」，用户仍可照常自评。 */
@@ -1025,9 +1662,8 @@ async function abandonPractice() {
     ? (S.queue || []).filter(c => S.answers && S.answers[c.id]).length
     : Math.min(S.idx + (S.phase === 'answer' ? 1 : 0), n);
   const msg = `放弃本组练习？\n\n· 本组还剩 ${Math.max(0, n - S.idx)} 题没做，已作答 ${answered} 题\n`
-    + '· 放弃后不能再继续，这组会在「今日回溯」里标为已放弃\n'
-    + (answered ? '· 已作答的题仍计入今日已练习，复习排期照常\n' : '')
-    + '· 想连记录一起清掉，可在今日回溯里点组头右侧的「删除」';
+    + '· 放弃后本组记录会被删除，已作答的题退回未作答\n'
+    + '· 这些题不计入今日练习、正确率和复习计划，之后仍会作为新题出现';
   if (!confirm(msg)) return;
   const gid = S.gid || '';
   stopClock(); stopLimitTimer();
@@ -2035,6 +2671,15 @@ function bindPick(el, fn) {
     if (kgSuspect()) { e.preventDefault(); e.stopPropagation(); return; }
     fn(e);
   });
+  el.addEventListener('keydown', e => {
+    if (e.target !== el || document.activeElement !== el || !el.matches('[role="button"][tabindex="0"]')) return;
+    if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+    e.stopPropagation();
+    if (e.shiftKey) return;
+    e.preventDefault();
+    if (!e.repeat) fn(e);
+  });
 }
 
 function renderOptions() {
@@ -2103,9 +2748,10 @@ function renderAct() {
   const answerable = !isRev(S);
   if (!answerable) { renderRevAct(act, c); return; }   // 复习页有自己的作答流程，见 renderRevAct
   if (S.phase === 'question') {
-    // 笔记常驻：做题时就能看到/补写本题笔记，不用先点按钮
-    act.innerHTML = `<p class="sub" style="margin-top:14px">👆 点击上方选项作答</p>${noteBox(c)}`;
+    // 收藏是所有练习环节共用的长期标记。
+    act.innerHTML = `<div class="qtools"><button class="qtool ${c.fav ? 'on' : ''}" id="t-fav">${c.fav ? '★ 已收藏' : '☆ 收藏'}</button></div><p class="sub" style="margin-top:14px">👆 点击上方选项作答</p>${noteBox(c)}`;
     bindNoteBox(act, c);
+    bindQtools(act, c, c);
     return;
   }
   const f = S.full;
@@ -2124,10 +2770,10 @@ function renderAct() {
     ${noteBox(f)}
     ${revealHtml(f)}
     <div class="grade" id="grade-bar">
-      <button class="g-again" data-g="1">忘记<small>1 · again 马上重来</small></button>
-      <button class="g-hard" data-g="3">困难<small>2 · hard 有点卡</small></button>
-      <button class="g-good" data-g="4">一般<small>3 · good 记住了</small></button>
-      <button class="g-easy" data-g="5">熟悉<small>4 · easy 轻松</small></button>
+      <button class="g-again" data-g="1">忘记<small>1 · 完全没印象 · ${gradeDueLabel(1, c)}</small></button>
+      <button class="g-hard" data-g="3">困难<small>2 · 想起来一点 · ${gradeDueLabel(3, c)}</small></button>
+      <button class="g-good" data-g="4">一般<small>3 · 基本记得 · ${gradeDueLabel(4, c)}</small></button>
+      <button class="g-easy" data-g="5">熟悉<small>4 · 很稳 · ${gradeDueLabel(5, c)}</small></button>
     </div>
     <p class="sub" id="rev-tip" style="margin-top:10px">按你的真实记忆强度自评（直接按键盘 1 / 2 / 3 / 4）。系统将据此计算下次复习间隔。</p>`;
   act.querySelectorAll('.grade button').forEach(b => b.onclick = () => doGrade(+b.dataset.g));
@@ -2140,20 +2786,20 @@ function renderAct() {
    · 选完选项不再自动定档，等用户自己选；选完档位即自动进入下一题
    · 解析只在作答后出现，且与选项各自折叠、互不影响
    · 掌握程度出现两次：不想看解析时用上面那条，看完长解析不用往回滚，用下面那条 */
-function revRateBtns() {
-  return `<button class="g-again" data-g="1">忘记<small>1 · again 完全没印象</small></button>
-    <button class="g-hard" data-g="3">困难<small>2 · hard 想起来一点</small></button>
-    <button class="g-good" data-g="4">一般<small>3 · good 基本记得</small></button>
-    <button class="g-easy" data-g="5">熟悉<small>4 · easy 很稳</small></button>`;
+function revRateBtns(card) {
+  return `<button class="g-again" data-g="1">忘记<small>1 · 完全没印象 · ${gradeDueLabel(1, card)}</small></button>
+    <button class="g-hard" data-g="3">困难<small>2 · 想起来一点 · ${gradeDueLabel(3, card)}</small></button>
+    <button class="g-good" data-g="4">一般<small>3 · 基本记得 · ${gradeDueLabel(4, card)}</small></button>
+    <button class="g-easy" data-g="5">熟悉<small>4 · 很稳 · ${gradeDueLabel(5, card)}</small></button>`;
 }
-function revRateHtml(slot, graded) {
+function revRateHtml(slot, graded, card) {
   const tip = graded
     ? `已记为「${gradeLabel(graded)}」· 点其它档位可直接改`
     : (slot === 1 ? '按 1 / 2 / 3 / 4 选档位 · 选完自动进入下一题'
       : '看完解析再评 · 按 1 / 2 / 3 / 4 选档位后自动进入下一题');
   return `<div class="rev-rate-slot" data-slot="${slot}">
     <div class="rev-rate-head"><b>掌握程度</b><span class="sub" style="margin:0">${tip}</span></div>
-    <div class="grade" id="grade-bar${slot === 2 ? '-2' : ''}">${revRateBtns()}</div>
+    <div class="grade" id="grade-bar${slot === 2 ? '-2' : ''}">${revRateBtns(card)}</div>
   </div>`;
 }
 function renderRevAct(act, c) {
@@ -2165,7 +2811,7 @@ function renderRevAct(act, c) {
           <b>这道题现在掌握得怎么样？</b>
           <span class="sub" style="margin:0">点上面的选项作答也行，凭回忆直接评也行</span>
         </div>
-        <div class="grade" id="grade-bar">${revRateBtns()}</div>
+        <div class="grade" id="grade-bar">${revRateBtns(c)}</div>
         <p class="sub rev-rate-tip">不想看选项就点上面的档位直接评，评完自动进入下一题；键盘 1 / 2 / 3 / 4 现在用来选 A / B / C / D。想先核对答案，点下面这行或直接按 0。</p>
         <div class="row" style="margin-top:10px"><button class="btn ghost sm" id="btn-reveal" type="button">🙈 直接看答案与解析（按 0）</button></div>
       </div>${noteBox(c)}`;
@@ -2199,7 +2845,7 @@ function renderRevAct(act, c) {
       <button class="qtool" id="t-push">📤 推题</button>
     </div>
     ${ansLine}
-    ${revRateHtml(1, graded)}
+    ${revRateHtml(1, graded, c)}
     <div class="rev-ana">
       <button class="rev-fold" id="rev-ana-toggle" type="button" aria-expanded="${anaOpen}">
         <span class="rev-fold-ico">${anaOpen ? '▾' : '▸'}</span><b>解析</b>
@@ -2207,7 +2853,7 @@ function renderRevAct(act, c) {
       </button>
       <div class="rev-fold-body" id="rev-ana-body" ${anaOpen ? '' : 'hidden'}>
         ${revealHtml(f)}
-        ${revRateHtml(2, graded)}
+        ${revRateHtml(2, graded, c)}
       </div>
     </div>
     ${noteBox(f)}`;
@@ -2388,13 +3034,10 @@ function renderDeferredAct() {
   const S = state.session, act = document.getElementById('act'); if (!act) return;
   const n = S.queue.length, done = S.queue.filter(c => S.answers[c.id]).length;
   const last = S.idx >= n - 1;
-  const mk = S.marked ? Array.from(S.marked) : [];
   act.innerHTML = `
     <div class="sheet-card">
-      <div class="sheet-card-head"><b>答题卡</b><span class="sub" style="margin:0">已答 ${done} / ${n} · 交卷前不显示对错</span>
-        ${mk.length ? `<button type="button" class="btn sm ghost" id="mk-list">⚑ 已标记 ${mk.length}</button>` : ''}</div>
+      <div class="sheet-card-head"><b>答题卡</b><span class="sub" style="margin:0">已答 ${done} / ${n} · 交卷前不显示对错</span></div>
       <div class="exam-nav">${S.queue.map((c, i) => `<button type="button" class="exam-dot ${S.answers[c.id] ? 'answered' : ''} ${i === S.idx ? 'cur' : ''}" data-i="${i}">${i + 1}</button>`).join('')}</div>
-      <div id="mk-box" hidden></div>
     </div>
     <div class="row deferred-nav">
       <button class="btn ghost" id="dq-prev" ${S.idx === 0 ? 'disabled' : ''}>← 上一题</button>
@@ -2408,22 +3051,6 @@ function renderDeferredAct() {
   document.getElementById('dq-prev').onclick = () => deferredGoto(S.idx - 1);
   const nx = document.getElementById('dq-next'); if (nx) nx.onclick = () => deferredGoto(S.idx + 1);
   document.getElementById('dq-submit').onclick = () => deferredSubmit(false);
-  // 本组临时标记：随时可看，点一条直接跳到那题（标记只在本次练习内有效）
-  const mkb = document.getElementById('mk-list');
-  if (mkb) mkb.onclick = () => {
-    const box = document.getElementById('mk-box');
-    if (!box.hidden) { box.hidden = true; return; }
-    box.hidden = false;
-    box.innerHTML = `<p class="sub" style="margin:8px 0 4px">本组已标记 ${mk.length} 题 · 仅本次练习有效，交卷后清空</p>` +
-      mk.map(id => {
-        const i = S.queue.findIndex(x => String(x.id) === String(id));
-        if (i < 0) return '';
-        const c = S.queue[i];
-        const stem = String(c.stem || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 34);
-        return `<button type="button" class="mk-row" data-i="${i}">第 ${i + 1} 题 · ${esc(stem)}${stem.length >= 34 ? '…' : ''}</button>`;
-      }).join('');
-    box.querySelectorAll('.mk-row').forEach(b => b.onclick = () => deferredGoto(+b.dataset.i));
-  };
 }
 
 /* 交卷：批量取答案判分 → 写入记忆曲线（对→一般 / 错或未答→忘记）→ 生成报告 */
@@ -2787,8 +3414,8 @@ function revSheetHtml() {
     const t = g ? '已记「' + gradeLabel(g) + '」' : (r.rev ? '已看解析，未评档' : '未评档');
     return `<button type="button" class="${cls.join(' ')}" data-rev-i="${i}" title="第 ${i + 1} 题 · ${t}">${i + 1}</button>`;
   }).join('');
-  return `<div class="sheet-card rev-sheet rev-deck" id="rev-deck">
-    <div class="rev-deck-head"><b>答题卡</b><span class="sub rev-sheet-count">已评 ${revN} / ${n}</span></div>
+  return `<div class="sheet-card rev-sheet rev-deck${S.reviewDurationMs ? ' timed-review-deck' : ''}" id="rev-deck">
+    <div class="rev-deck-head"><b>${S.reviewDurationMs ? '复习进度' : '答题卡'}</b><span class="sub rev-sheet-count">${S.reviewDurationMs ? `已复习 ${Math.max(0, +S.reviewCount || 0)} 题` : `已评 ${revN} / ${n}`}</span></div>
     <div class="exam-nav rev-deck-nav">${dots}</div>
   </div>`;
 }
@@ -2816,6 +3443,8 @@ function syncRevSheet() {
   });
   const cnt = box.querySelector('.rev-sheet-count');
   if (cnt) cnt.textContent = `已评 ${revN} / ${S.queue.length}`;
+  const stat = document.getElementById('pp-stat');
+  if (stat && S.reviewDurationMs) stat.innerHTML = `已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b> 题`;
 }
 
 /* 复习：跳到指定题号（答题卡点号用）。走与「下一题」同一套结算规则。 */
@@ -2924,20 +3553,38 @@ async function doGrade(g, opt) {
   S._grading = true;
   const first = !prevG;                       // 第一次评这题（不是改评）
   const dur = first ? Math.round(qElapsed(S)) : (rec.ms || Math.round(qElapsed(S)));
-  if (first) S.times.push(dur); else if (rec && !rec.ms) rec.ms = dur;
   stopLimitTimer();
-  let gr = null;
+  let gr;
   try {
     gr = await POST('/api/grade', { id: c.id, grade: g, choice: S.chosen || '',
                                     gid: S.gid || '', revise: (!first && rev) ? 1 : 0 });
-  } catch (e) { }
-  if (gr && typeof gr.interval === 'number') S.lastInterval = gr.interval;
+    if (!gr || gr.ok !== true) throw new Error('未收到评分确认');
+    if (gr.interval != null && gr.interval !== undefined) {
+      const labels = { 1: '忘记', 3: '困难', 4: '一般', 5: '熟悉' };
+      const tip = document.getElementById('rev-tip');
+      if (tip) tip.textContent = `已评为「${labels[g] || '掌握'}」· 下次复习：${gr.interval <= 1 ? '1 天后' : gr.interval + ' 天后'}`;
+    }
+  } catch (e) {
+    S._grading = false;
+    if (state.session === S && S.queue[S.idx] === c) toast('评分未确认，请检查网络后重试');
+    return;
+  }
+  if (first) S.times.push(dur); else if (rec && !rec.ms) rec.ms = dur;
+  if (typeof gr.interval === 'number') S.lastInterval = gr.interval;
   // 回溯：边答边对记「看答案那一刻」的选择与客观正误；复习模式没有选项，用自评档位判对错
   const ans = (S.full && S.full.answer) || '';
   const correct = rev
     ? (g >= 3 ? 1 : 0)
     : ((S.chosen && String(S.chosen).toUpperCase() === String(ans).toUpperCase()) ? 1 : 0);
-  markPractice(S, [{ qid: c.qid, choice: S.chosen || '', correct, timeout: 0, ms: dur, pos: S.idx + 1 }]);
+  const practiceMarkPromise = markPractice(S, [{ qid: c.qid, choice: S.chosen || '', correct, timeout: 0, ms: dur, pos: S.idx + 1 }]);
+  if (rev && first) {
+    S.reviewCounted = S.reviewCounted || new Set();
+    if (!S.reviewCounted.has(c.id)) {
+      S.reviewCounted.add(c.id);
+      S.reviewCount = Math.max(0, +S.reviewCount || 0) + 1;
+    }
+    await practiceMarkPromise;
+  }
   refreshSide();
   S.graded = g;
   S._grading = false;
@@ -2964,6 +3611,25 @@ function nextCard() {
   S._grading = false;      // 换题即解锁：下一题必须能正常自评
   S.idx++;
   if (S.idx >= S.queue.length) {
+    // 完整复习与限时复习都以每日额度为池，逐批续题。
+    if (S.mode === 'review') {
+      endPractice(S).then(() => {
+        if (state.session !== S || S.reviewEnded) return;
+        S.gid = ''; S.gidPending = null;
+        moreCards().then(() => {
+          if (state.session !== S || S.reviewEnded) return;
+          if (!S.queue.length) {
+            S.reviewPoolDone = true;
+            if (S.reviewDurationMs) finishTimedReview(S, true);
+            else finishSession();
+            return;
+          }
+          S.reviewPoolDone = false;
+          ensureGid(S); renderCard(); saveSession();
+        });
+      });
+      return;
+    }
     // 这一批题做完了：回溯里把本组收尾；接着抽到的下一批算新的一组
     endPractice(S);
     S.gid = ''; S.gidPending = null;
@@ -3109,12 +3775,20 @@ function tickClock() {
   if (!S || !nowEl || !allEl) return;
   nowEl.textContent = fmtClock(qElapsed(S));
   allEl.textContent = fmtClock(allElapsed(S));
+  const reviewLeft = document.getElementById('review-left');
+  if (reviewLeft && S.reviewDurationMs) {
+    const left = Math.max(0, S.reviewDurationMs - allElapsed(S));
+    reviewLeft.textContent = fmtClock(left);
+    reviewLeft.parentElement.classList.toggle('low', left <= 5 * 60000);
+    if (left <= 0 && !S._grading && !S._revPicking) finishTimedReview(S, false);
+  }
   syncClockUi(S);
 }
 function startClock() {
   stopClock();
   const S = state.session;
   if (!S || !document.getElementById('qtimer')) return;
+  if (S.reviewEnded) { clockPause(S); return; }
   clockResume(S);                  // 进入答题 / 换题 / 从别的页面回来都自动继续
   tickClock();
   CLOCK_TIMER = setInterval(tickClock, 500);
@@ -3127,6 +3801,7 @@ function pauseClock() {
   const S = state.session;
   if (S) clockPause(S);
   stopClock();
+  stopReviewCountdown();
   // 先答后对中途离开：把已选答案先落库，回溯里能看到「做到哪、选了什么」
   if (S && isDeferred(S) && !S.submitted && S.answers) {
     const now = Date.now();
@@ -3301,13 +3976,6 @@ function durHtml(ms) {
   const h = Math.floor(total / 60), m = total % 60;
   return h + '<small>小时</small>' + (m ? m + '<small>分</small>' : '');
 }
-function durText(ms) {
-  const total = Math.max(0, Math.round((ms || 0) / 60000));
-  if (total < 1) return '不到 1 分钟';
-  if (total < 60) return total + ' 分钟';
-  const h = Math.floor(total / 60), m = total % 60;
-  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
-}
 
 /* 紧凑时长：看板小卡片里用，避免「1 小时 30 分」被列宽截断 */
 function durTight(ms) {
@@ -3319,8 +3987,7 @@ function durTight(ms) {
 }
 
 /* ---------- 学习时长三段：做题 / 看解析 / 复习 ----------
-   服务端把每天的总时长拆成 answer / analysis / review 三段（旧数据只有总数，落在 other 里）。
-   卡片里用一行小字，统计页用堆叠条，三段之和永远等于总时长。 */
+   服务端把每天的总时长拆成 answer / analysis / review 三段，旧数据单列为 other。 */
 const TP_KINDS = [['answer', '做题', 'a'], ['analysis', '看解析', 'n'], ['review', '复习', 'r']];
 function tpOther(parts, ms) {
   const s = (parts && ((parts.answer || 0) + (parts.analysis || 0) + (parts.review || 0))) || 0;
@@ -3332,66 +3999,6 @@ function tpLine(parts, ms) {
     .map(([k, label, cls]) => `<span><i class="tp-dot ${cls}"></i>${label} ${durTight(parts[k])}</span>`);
   if (other > 0) rows.push(`<span><i class="tp-dot o"></i>旧记录 ${durTight(other)}</span>`);
   return rows.length ? `<div class="tp-line">${rows.join('')}</div>` : '';
-}
-function tpBar(parts, ms) {
-  const items = TP_KINDS.map(([k, label, cls]) => [parts && parts[k] || 0, label, cls]);
-  const other = tpOther(parts, ms);
-  if (other > 0) items.push([other, '旧记录（未拆分）', 'o']);
-  const total = items.reduce((a, b) => a + b[0], 0);
-  if (!total) return '<div class="tp-bar empty"></div>';
-  return `<div class="tp-bar">${items.filter(x => x[0] > 0)
-    .map(([v, label, cls]) => `<i class="${cls}" style="width:${(v / total * 100).toFixed(2)}%" title="${label} ${durText(v)}"></i>`).join('')}</div>`;
-}
-/* 统计页的「学习时长构成」整块卡片：今日/累计三段 + 近 14 天逐日堆叠柱 */
-function timeStatHtml(ts, daysN = 14) {
-  if (!ts) return '<div class="card"><p class="sub" style="margin:0">学习时长构成暂时取不到，刷新页面再试。</p></div>';
-  const t = ts.today || {}, tot = ts.total || {};
-  const byDay = {};
-  (ts.days || []).forEach(d => { byDay[d.day] = d; });
-  const list = [];
-  for (let i = daysN - 1; i >= 0; i--) {
-    const dt = new Date(); dt.setDate(dt.getDate() - i);
-    const k = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-    list.push(byDay[k] || { day: k, ms: 0, answer: 0, analysis: 0, review: 0, other: 0 });
-  }
-  const maxMs = Math.max(1, ...list.map(d => d.ms || 0));
-  const seg = (v, cls, label) => v > 0
-    ? `<i class="${cls}" style="flex-grow:${v}" title="${label} ${durText(v)}"></i>` : '';
-  const cols = list.map(d => {
-    const tip = `${d.day} · 共 ${durText(d.ms)}｜做题 ${durText(d.answer)}｜看解析 ${durText(d.analysis)}`
-      + `｜复习 ${durText(d.review)}${d.other ? '｜旧记录 ' + durText(d.other) : ''}`;
-    const dd = String(d.day);
-    const dt = new Date(dd + 'T00:00:00');
-    // 柱高 = 当天总量 / 最多的一天（最少留 2%，空白的日子也有一条底线，看得出「这天没学」）
-    const h = d.ms ? Math.max(2, d.ms / maxMs * 100) : 0;
-    return `<div class="tp-col" title="${esc(tip)}" aria-label="${esc(tip)}">
-      <div class="tp-stack" style="height:${h.toFixed(2)}%">${seg(d.answer, 'a', '做题')}${seg(d.analysis, 'n', '看解析')}${seg(d.review, 'r', '复习')}${seg(d.other, 'o', '旧记录')}</div>
-      <span>${isNaN(dt.getTime()) ? '' : dt.getDate()}</span></div>`;
-  }).join('');
-  const legend = o => `<div class="tp-legend">
-      <span><i class="tp-dot a"></i>做题 <b>${durTight(o.answer)}</b></span>
-      <span><i class="tp-dot n"></i>看解析 <b>${durTight(o.analysis)}</b></span>
-      <span><i class="tp-dot r"></i>复习 <b>${durTight(o.review)}</b></span>
-      ${o.other ? `<span><i class="tp-dot o"></i>旧记录 <b>${durTight(o.other)}</b></span>` : ''}
-    </div>`;
-  return `<div class="card">
-    <div class="tp-head">
-      <div style="flex:1;min-width:250px">
-        <p class="sub" style="margin:0">今日 · 共 ${durText(t.ms || 0)}</p>
-        ${tpBar(t, t.ms)}
-        ${legend(t)}
-      </div>
-      <div style="flex:1;min-width:250px">
-        <p class="sub" style="margin:0">累计 · 共 ${durText(tot.ms || 0)}</p>
-        ${tpBar(tot, tot.ms)}
-        ${legend(tot)}
-      </div>
-    </div>
-    <p class="sub" style="margin:20px 0 0">近 ${daysN} 天每天的时间构成（柱高 = 当天总时长，鼠标悬停看三段明细）</p>
-    <div class="tp-cols">${cols}</div>
-    <p class="sub" style="margin:14px 0 0">做题 = 在答题纸上思考与作答；看解析 = 对答案、读解析、翻真题；
-      复习 = 复习到期里的回忆自评。三者互斥，相加就是当天总学习时长。</p>
-  </div>`;
 }
 
 /* ---------- 功能2：限时模式倒计时 / 超时自动判错 ---------- */
@@ -3453,7 +4060,8 @@ async function timeoutCurrent() {
 
 async function moreCards() {
   const S = state.session, p = new URLSearchParams();
-  p.set('mode', S.mode); p.set('size', String((S.cfg && S.cfg.size) || loadSessionSize()));
+  p.set('mode', S.mode); p.set('size', String((S.cfg && S.cfg.size) || (S.mode === 'review' ? 500 : loadSessionSize())));
+  if (S.mode === 'review' && S.reviewDurationMs) p.set('timed', '1');
   const cfg = S.cfg || {};
   if (cfg.module) p.set('module', cfg.module);
   if (cfg.category) p.set('category', cfg.category);
@@ -3461,6 +4069,7 @@ async function moreCards() {
   if (cfg.ref) p.set('ref', cfg.ref);
   let res = { cards: [] }; try { res = await API('/api/next?' + p); } catch (e) { }
   if (res.cards.length) { S.queue = res.cards; S.idx = 0; }
+  else if (S.mode === 'review') S.reviewPoolDone = true;
 }
 
 /* ---------- 练习报告（先答后对交卷后） ---------- */
@@ -3509,7 +4118,8 @@ function renderReport() {
   const scope = isExam
     ? ((S.examMeta && S.examMeta.mode === 'paper') ? '整卷真题' : '按规则混合出题')
     : ([cfg.module, cfg.category].filter(Boolean).join(' / ') || '全部模块');
-  const backHref = isExam ? '#/exam' : '#/study';
+  const practiceHref = S.mode === 'new' ? '#/study?mode=new' : '#/study';
+  const backHref = isExam ? '#/exam' : practiceHref;
   app.innerHTML = `
   <div class="report">
     <div class="rp-top">
@@ -3553,7 +4163,7 @@ function renderReport() {
       <button class="btn ok big" id="rp-wrong" ${right === total ? 'disabled title="本次全部答对"' : ''}>错题解析${right === total ? '' : `（${total - right}）`}</button>
     </div>
     <div class="row" style="justify-content:center;margin-top:12px">
-      <a class="btn ghost sm" href="#/study">再练一组</a>
+      <a class="btn ghost sm" href="${practiceHref}">再练一组</a>
       <a class="btn ghost sm" href="#/wrongbook">看错题本</a>
       <a class="btn ghost sm" href="#/">返回总览</a>
     </div>
@@ -3645,16 +4255,16 @@ function analysisPage(rows, filter, pos, ctx) {
     state.gradeCtx = r.rated ? null : (g => rateReportItem(r, g, gbox));
   }
 }
-/* 「返回总览」兜底：练习报告 / 复习完成页 / 交卷结果都是在 #app 里就地渲染的，不改 hash。
-   如果当前 hash 已经是 #/（例如从总览点「继续复习」进来），<a href="#/"> 不会触发 hashchange，
-   点了没有任何反应。这里统一接管：只要还在答题 / 报告 / 交卷结果里，就走 backToDashboard()。 */
+/* 答题和报告在 #app 就地渲染。链接指向当前 hash 时，直接走正常路由的离页清理与渲染。 */
 document.addEventListener('click', (e) => {
-  const a = e.target && e.target.closest ? e.target.closest('a[href="#/"]') : null;
-  if (!a) return;
-  if ((location.hash || '#/').split('?')[0] !== '#/') return;   // hash 会变，交给路由
-  if (!state.session) return;                                   // 已经在总览页，正常跳
+  if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  if (!state.session) return;
+  const a = e.target && e.target.closest ? e.target.closest('a[href^="#/"]') : null;
+  if (!a || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+  if (a.getAttribute('href') !== (location.hash || '#/')) return;
   e.preventDefault();
-  backToDashboard();
+  saveSession();
+  nav();
 });
 
 /* 练习报告的解析入口（行为与改造前一致） */
@@ -3690,6 +4300,7 @@ async function rvGroupAnalysis(gid, filter, pos) {
 async function finishSession() {
   captureInk();                       // 本组结束：最后一题的笔迹先收好，随后整组清除
   const S0 = state.session; if (S0) clockPause(S0);
+  stopReviewCountdown();
   if (S0) endPractice(S0);            // 回溯：本组标记为已完成并记下总用时
   stopClock();
   clearInkStore();
@@ -3702,9 +4313,8 @@ async function finishSession() {
   const revGraded = revMode ? S.queue.filter(x => ((S.rev || {})[x.id] || {}).g).length : 0;
   const acc = total ? Math.round(right / total * 100) : 0;
   const doneLine = revMode
-    ? `本轮复习 ${total} 题 · 已评掌握程度 ${revGraded} 题${revGraded < total ? ` · 还有 ${total - revGraded} 题没评（会留在复习计划里）` : ' · 全部评完 👍'}`
+    ? (S.reviewDurationMs ? `已复习 ${Math.max(0, +S.reviewCount || 0)} 题（已评分）` : `本轮复习 ${total} 题 · 已评掌握程度 ${revGraded} 题${revGraded < total ? ` · 还有 ${total - revGraded} 题没评（会留在复习计划里）` : ' · 全部评完 👍'}`)
     : `本轮练习 ${total} 题 · 对 ${right} · 错 ${wrong}`;
-  const marked = S.marked ? Array.from(S.marked) : [];
   let timing = '';
   if (S.limitOn && S.times && S.times.length) {
     const sum = S.times.reduce((a, b) => a + b, 0);
@@ -3728,11 +4338,6 @@ async function finishSession() {
     <h2>本组完成！</h2>
     <p>${doneLine}</p>
     ${timing}
-    ${marked.length ? `<div class="card" style="max-width:560px;margin:10px auto 0;text-align:left">
-      <h3 style="margin:0 0 6px">⚑ 本组标记的题（${marked.length}）</h3>
-      <p class="sub" style="margin:0 0 12px">这些标记仅在本组有效，退出后清除。可一键进入复盘模式单独重做。</p>
-      <button class="btn warn" onclick="startSession({mode:'ids',ids:[${marked.join(',')}]})">▶ 复盘标记题（${marked.length}）</button>
-    </div>` : ''}
     <div class="row"><a class="btn ok" href="#/review">继续复习到期</a>
       <a class="btn" href="#/study">练习更多新题</a>
       <a class="btn ghost" href="#/wrongbook">看错题本</a>
@@ -3748,7 +4353,7 @@ document.addEventListener('visibilitychange', () => {
   const S = state.session;
   if (!S || S.submitted) return;
   if (document.hidden) { captureInk(); clockPause(S); stopClock(); try { saveSession(); } catch (e) { } }
-  else if (document.getElementById('qtimer')) startClock();
+  else if (document.getElementById('qtimer')) { startClock(); if (S.reviewDurationMs) startReviewCountdown(); }
 });
 window.addEventListener('pagehide', () => {
   try { flushReportGrades(true); } catch (e) { }   // 关页面：未自评的题也要写进复习计划
@@ -3781,6 +4386,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (S && document.getElementById('opts')) {
     if (typing) return;
+    // 选项揭晓后会重建 DOM，长按的后续回车可能已落到全局，不能因此再跳一题。
+    if (e.repeat && e.key === 'Enter') return;
     const answerable = !isRev(S);
     // 复习：← / → 在题与题之间跳（← 回去改掌握程度，→ 前进）
     if (!answerable && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
@@ -3853,16 +4460,19 @@ async function viewBrowse(extra) {
     bank: q.get('bank') || '', group: q.get('group') || '',
   };
   loading('查询中…');
+  const pending = app.firstElementChild;
   const [fac, res] = await Promise.all([API('/api/facets'), API('/api/browse?' + buildQ(f))]);
+  if (pending !== app.firstElementChild) return;
   const banks = BOOT.qbanks || [];
   const bankView = !!(f.bank && f.bank !== 'builtin');
   const bankInfo = bankView ? banks.find(b => b.id === f.bank) : null;
   const heading = f.only === 'wrong' ? '错题本' : f.only === 'fav' ? '我的收藏'
-    : f.only === 'discarded' ? '已丢弃的题'
+    : f.only === 'discarded' ? '已丢弃的题' : f.only === 'ignored' ? '已忽略题目'
       : bankInfo ? bankInfo.name : f.bank === 'builtin' ? '真题浏览 · 内置真题库' : '真题浏览';
   const dFrom = f.only === 'wrong' ? '&from=wrong' : f.only === 'fav' ? '&from=fav' : '';   // 详情页可翻上/下一题
   const actionBtn = f.only === 'wrong' ? `<a class="btn ok" href="#" onclick="startSession({mode:'wrong'});return false;">▶ 只练错题</a>`
-    : f.only === 'fav' ? `<a class="btn ok" href="#" onclick="startSession({mode:'fav'});return false;">▶ 只练收藏</a>` : '';
+    : f.only === 'fav' ? `<a class="btn ok" href="#" onclick="startSession({mode:'fav'});return false;">▶ 只练收藏</a>`
+      : bankView || f.bank === 'builtin' ? `<span class="row"><a class="btn sm ok" href="#/study?mode=new&bank=${encodeURIComponent(f.bank)}">练本库新题</a>${bankView ? `<a class="btn sm ghost" href="#/bank/manage?id=${encodeURIComponent(f.bank)}">题库设置</a>` : ''}</span>` : '';
   const droppedN = res.discarded || 0;
   const groupLabel = (bankInfo && bankInfo.group_label) || '分类';
   const go = () => goBrowse({
@@ -3872,11 +4482,11 @@ async function viewBrowse(extra) {
     bank: f.bank, group: bankView ? val('b-group') : '', only: f.only, page: 1,
   });
   app.innerHTML = `
-  <h1>${esc(heading)}</h1><p class="sub">共匹配 ${res.total.toLocaleString()} 题 · 点击查看全部深度标注
-    ${bankInfo ? `· 本页按该题库自己的${esc(groupLabel)}分类浏览` : ''}</p>
+  <div class="folio workspace browse-workspace">
+  ${workspaceHead(heading, bankInfo ? `按题库${groupLabel}浏览` : '', '#/bank', '题库', actionBtn)}
   ${bankBarHtml(f)}
-  <div class="card" style="margin-bottom:16px">
-    <h2 style="margin-top:0">🔍 题干关键词搜题</h2>
+  <section class="workspace-panel browse-search">
+    <h2>${uiIcon('browse')}搜索题干</h2>
     <div class="filters">
       <label class="fld">模块<select id="s-mod"><option value="">全部</option>
         ${BOOT.modules.map(m => `<option ${f.module === m.module ? 'selected' : ''}>${esc(m.module)}</option>`).join('')}</select></label>
@@ -3885,17 +4495,17 @@ async function viewBrowse(extra) {
       <label class="fld">关键词<input id="s-q" size="22" placeholder="如 增长率 / 下列表述正确" value="${esc(f.q)}"></label>
       <button class="btn" id="s-search">搜索</button>
     </div>
-    <div id="search-hist" class="chipset" style="margin:6px 0 12px"></div>
-    <div id="search-results"></div>
-  </div>
-  ${actionBtn ? `<div class="row" style="margin-bottom:14px">${actionBtn}</div>` : ''}
-  <div class="row" style="margin-bottom:14px;gap:8px;flex-wrap:wrap">
-    <a class="btn sm ${f.only === 'discarded' ? 'ok' : 'ghost'}" href="#/browse?only=discarded">🚫 已丢弃${droppedN ? ' ' + droppedN : ''}</a>
-    ${f.only === 'discarded'
-      ? `<a class="btn sm ghost" href="#/browse">← 回到全部真题</a><span class="sub" style="margin:0">丢弃的题不会出现在练习里；点「恢复」即可放回抽题池</span>`
-      : `<span class="sub" style="margin:0">练习时不想再做的题，可在题头点「🚫 丢弃」放进来</span>`}
-  </div>
-  <div class="card" style="margin-bottom:16px"><div class="filters">
+    <div id="search-hist" class="chipset"></div>
+    <div id="search-results" aria-live="polite"></div>
+  </section>
+  <section class="workspace-panel browse-filter">
+    <div class="workspace-panel-head"><h2>筛选列表</h2>
+      <span class="row" style="gap:10px">
+        ${f.only ? '<a class="work-text-link" href="#/browse">全部真题</a>' : '<a class="work-text-link" href="#/browse?only=discarded">已丢弃' + (droppedN ? ' · ' + droppedN : '') + '</a>'}
+        <a class="work-text-link" href="#/browse?only=ignored">已忽略</a>
+      </span>
+    </div>
+    <div class="filters">
     ${bankView ? `
     <label class="fld">${esc(groupLabel)}<select id="b-group"><option value="">全部${esc(groupLabel)}</option>
       ${((bankInfo && bankInfo.groups) || []).map(g => `<option ${f.group === g.key ? 'selected' : ''} value="${esc(g.key)}">${esc(g.key)}（${g.n}）</option>`).join('')}</select></label>
@@ -3910,9 +4520,11 @@ async function viewBrowse(extra) {
       ${fac.years.map(y => `<option ${f.year === y ? 'selected' : ''}>${esc(y)}</option>`).join('')}</select></label>
     <label class="fld">考点名<input id="b-kd" size="16" value="${esc(f.kadian)}"></label>`}
     <label class="fld">关键词<input id="b-q" size="18" placeholder="关键字" value="${esc(f.q)}"></label>
-    <button class="btn" id="b-go">筛选</button>
-  </div></div>
-  <div class="card tbl-wrap cards" style="padding:0;overflow:auto"><table><thead><tr>
+    <button class="btn" id="b-go">应用筛选</button>
+    </div>
+  </section>
+  <div class="workspace-panel-head browse-result-head"><h2>题目列表</h2><span class="sub">匹配 ${res.total.toLocaleString()} 题</span></div>
+  ${res.rows.length ? `<div class="card tbl-wrap cards workspace-table" tabindex="0" role="region" aria-label="题目列表"><table><thead><tr>
     <th>${bankView ? groupLabel + ' / 题号' : '考点 / 大类'}</th>
     ${bankView ? '' : '<th>地区</th><th>年份</th>'}<th>答</th><th>对错</th><th>状态</th><th>下次复习</th><th>★</th><th></th></tr></thead><tbody>
     ${res.rows.map(r => `<tr>
@@ -3925,14 +4537,31 @@ async function viewBrowse(extra) {
       <td data-inline data-label="状态"><span class="tag ${esc(r.status)}">${{ new: '未学', learning: '学习中', review: '复习中' }[r.status] || r.status}</span>${r.dropped ? ' <span class="tag dropped">🚫 已丢弃</span>' : ''}</td>
       <td data-inline data-label="复习">${r.status === 'new' ? '—' : esc(r.due) + (r.due <= BOOT.today ? ' ⏰' : '')} ${r.interval ? '<span class="tag">' + r.interval + 'd</span>' : ''}</td>
       <td data-inline data-label="">${r.fav ? '★' : ''}</td>
-      <td data-inline data-label=""><div class="row" style="gap:10px;justify-content:flex-end"><a class="linkback" href="#/detail?id=${r.id}${dFrom}">详情</a>${f.only === 'discarded' ? `<button class="btn sm ghost row-restore" type="button" data-id="${r.id}">↺ 恢复</button>` : ''}</div></td></tr>`).join('')}
-  </tbody></table></div>
-  ${pager(res.total, f.page, f)}`;
+      <td data-inline data-label=""><div class="row" style="gap:8px;justify-content:flex-end"><a class="linkback" href="#/detail?id=${r.id}${dFrom}">详情</a>${f.only === 'discarded' ? `<button class="btn sm ghost row-restore" type="button" data-id="${r.id}">↺ 恢复</button>` : ''}${f.only === 'ignored' ? `<button class="btn sm ghost row-unignore" type="button" data-qid="${esc(r.qid)}" data-bank="${esc(f.bank || '')}">↺ 恢复进新题</button>` : ''}${bankView && f.only !== 'ignored' ? `<button class="btn sm ghost row-ignore" type="button" data-qid="${esc(r.qid)}" data-bank="${esc(f.bank)}">移出新题</button>` : ''}</div></td></tr>`).join('')}
+  </tbody></table></div>` : '<div class="workspace-panel empty">没有符合条件的题目。可以调整筛选条件后再试。</div>'}
+  ${pager(res.total, f.page, f)}
+  </div>`;
   document.querySelectorAll('.row-restore').forEach(b => b.onclick = async () => {
     b.disabled = true;
     try {
       await POST('/api/discard', { id: +b.dataset.id, on: 0 });
       toast('已恢复 · 会重新回到抽题与复习计划');
+      viewBrowse();
+    } catch (e) { b.disabled = false; toast('恢复失败：' + (e.message || e)); }
+  });
+  document.querySelectorAll('.row-ignore').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await POST('/api/qbanks/ignore', { bank: b.dataset.bank, qids: [b.dataset.qid], on: 1 });
+      toast('已移出练习新题 · 仍可在本页浏览和复习');
+      b.textContent = '已移出';
+    } catch (e) { b.disabled = false; toast('操作失败：' + (e.message || e)); }
+  });
+  document.querySelectorAll('.row-unignore').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await POST('/api/qbanks/ignore', { bank: b.dataset.bank, qids: [b.dataset.qid], on: 0 });
+      toast('已恢复进练习新题');
       viewBrowse();
     } catch (e) { b.disabled = false; toast('恢复失败：' + (e.message || e)); }
   });
@@ -3944,7 +4573,6 @@ async function viewBrowse(extra) {
   if (f.q) runSearch();
 }
 /* ---------- 功能4：题干关键词搜题 ---------- */
-function jq(s) { return JSON.stringify(s); }
 async function runSearch() {
   const kw = (document.getElementById('s-q') || {}).value;
   if (!kw || !kw.trim()) { const b = document.getElementById('search-results'); if (b) b.innerHTML = '<div class="sub">输入关键词后回车或点击搜索</div>'; return; }
@@ -3952,11 +4580,21 @@ async function runSearch() {
   pushSearchHist(term); renderSearchHist();
   const m = val('s-mod'), c = val('s-cat');
   const p = new URLSearchParams(); p.set('q', term); if (m) p.set('module', m); if (c) p.set('category', c); p.set('size', '30');
-  const res = await API('/api/search?' + p);
-  const box = document.getElementById('search-results'); if (!box) return;
+  const box = document.getElementById('search-results');
+  if (!box) return;
+  const requestKey = p.toString();
+  box.dataset.search = requestKey;
+  box.innerHTML = '<p class="sub">正在搜索题干…</p>';
+  let res;
+  try { res = await API('/api/search?' + requestKey); }
+  catch (e) {
+    if (box.isConnected && box.dataset.search === requestKey) box.innerHTML = '<p class="sub">搜索暂时失败，请再试一次。</p>';
+    return;
+  }
+  if (!box.isConnected || box.dataset.search !== requestKey) return;
   if (!res.rows.length) { box.innerHTML = `<div class="empty" style="padding:20px">没有匹配「${esc(term)}」的题干</div>`; return; }
   box.innerHTML = `<p class="sub">匹配 ${res.total} 题（显示前 ${res.rows.length} 条）· 点击卡片看完整标注</p>` +
-    res.rows.map(r => `<div class="card kd-card" style="margin-bottom:10px;cursor:pointer" onclick="location.hash='#/detail?id=${r.id}'">
+    res.rows.map(r => `<a class="workspace-panel workspace-topic browse-hit" href="#/detail?id=${r.id}">
       <div class="row" style="justify-content:space-between"><b>${esc((r.kadian || '').split('/').pop().slice(0, 30))}</b>
         <span class="tag">${esc(r.module)}/${esc(r.category)}</span></div>
       <div class="sub" style="margin:6px 0">${esc(r.snippet)}…</div>
@@ -3964,12 +4602,26 @@ async function runSearch() {
         <span class="tag ${r.status === 'new' ? 'new' : r.status}">${{ new: '未学', learning: '学习中', review: '复习中' }[r.status] || r.status}</span>
         ${r.wrong ? '<span class="tag learning">曾答错</span>' : ''}${r.fav ? '<span class="tag review">★</span>' : ''}
         <span class="sub" style="margin:0">正确答案 ${esc(r.answer)}</span></div>
-    </div>`).join('');
+    </a>`).join('');
 }
 function renderSearchHist() {
   const box = document.getElementById('search-hist'); if (!box) return;
   const h = loadSearchHist();
-  box.innerHTML = h.length ? ('<span class="sub" style="margin:0 8px 0 0">最近搜索：</span>' + h.map(k => `<button class="qtool" onclick="fillSearch(${jq(k)})">${esc(k)}</button>`).join('')) : '';
+  box.replaceChildren();
+  if (!h.length) return;
+  const label = document.createElement('span');
+  label.className = 'sub';
+  label.textContent = '最近搜索：';
+  box.append(label);
+  for (const keyword of h) {
+    if (typeof keyword !== 'string') continue;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'qtool';
+    button.textContent = keyword;
+    button.onclick = () => fillSearch(keyword);
+    box.append(button);
+  }
 }
 function fillSearch(k) { const i = document.getElementById('s-q'); if (i) i.value = k; runSearch(); }
 
@@ -3985,23 +4637,20 @@ async function viewWrongbook() {
     <td>${r.status === 'new' ? '—' : esc(r.due) + (r.due <= BOOT.today ? ' ⏰' : '')}</td>
     <td><a class="linkback" href="#/detail?id=${r.id}&from=wrong">详情</a></td></tr>`).join('');
   app.innerHTML = `
-  <h1>错题本</h1><p class="sub">答错的题会自动收集到这里。连续两次自评「一般/熟悉」将自动移出待重练队列。</p>
+  <div class="folio workspace wrong-workspace">
+  ${workspaceHead('错题本', '连续两次自评「一般」或「熟悉」，题目会移出待重练队列。', '#/bank', '题库', '<button class="btn ok" id="wb-redo">开始错题重练</button>')}
   <div class="grid g3">
     <div class="card kpi bad"><div class="n">${st.total}</div><div class="l">📕 错题总数</div></div>
     <div class="card kpi ok"><div class="n">${st.mastered}</div><div class="l">✅ 已掌握</div></div>
     <div class="card kpi warn"><div class="n">${st.pending}</div><div class="l">🔁 待重练</div></div>
   </div>
-  <div class="center" style="padding:26px">
-    <div class="row">
-      <button class="btn big ok" id="wb-redo">▶ 开始错题重练</button>
-      <a class="btn big ghost" href="#/browse?only=wrong">查看错题明细列表</a>
-    </div>
+  <div class="workspace-panel-head browse-result-head"><h2>最近错题</h2>
+    <a class="work-text-link" href="#/browse?only=wrong">查看全部错题 ${uiIcon('arrow')}</a>
   </div>
-  <h2>待重练预览（最近 ${Math.min(8, (list.rows || []).length)} 题）</h2>
   ${ (list.rows && list.rows.length) ? `<div class="card" style="padding:0;overflow:auto"><table><thead><tr>
     <th>考点 / 大类</th><th>地区</th><th>年份</th><th>答</th><th>状态</th><th>下次复习</th><th></th></tr></thead><tbody>
-    ${mkList(list.rows)}</tbody></table></div>` : '<div class="empty">还没有错题，先去练习吧</div>' }
-  `;
+    ${mkList(list.rows)}</tbody></table></div>` : '<div class="workspace-panel empty">还没有错题，练习中答错的题会出现在这里。</div>' }
+  </div>`;
   const rb = document.getElementById('wb-redo');
   if (rb) rb.onclick = () => startSession({ mode: 'wrongredo' });
 }
@@ -4040,19 +4689,19 @@ async function viewDetail(id, from) {
   }
   const navHref = k => `#/detail?id=${seq[k]}&from=${seqFrom}`;
   const backHref = seqFrom === 'wrong' ? '#/wrongbook' : seqFrom === 'fav' ? '#/favorites' : '';
-  const backLabel = seqFrom === 'wrong' ? '← 返回错题本' : seqFrom === 'fav' ? '← 返回收藏' : '← 返回';
+  const backLabel = seqFrom === 'wrong' ? '错题本' : seqFrom === 'fav' ? '我的收藏' : '真题浏览';
+  const topic = (c.kadian || c.bank_label || '').split('/').pop();
   app.innerHTML = `
-  ${backHref ? `<a class="linkback" href="${backHref}">${backLabel}</a>`
-      : `<a class="linkback" onclick="history.back()">${backLabel}</a>`}
-  <div class="qhead" style="margin-top:10px">
+  <article class="folio workspace workspace-review">
+  ${workspaceHead(topic || '题目解析', c.paper, backHref || '#/browse', backLabel,
+    backHref ? '' : '<button class="btn ghost" type="button" id="detail-back">返回上一页</button>')}
+  <div class="qhead">
     <span class="tag">${esc(c.module)}/${esc(c.category)}</span>
     <span class="tag">${esc(c.region)} ${esc(c.year)}</span>
     <span class="tag ${esc(s ? s.status : 'new')}">${{ new: '未学', learning: '学习中', review: '复习中' }[s ? s.status : 'new'] || ''}</span>
     <span class="tag">下次复习 ${s ? esc(s.due) : '—'}</span>
     ${d.dropped ? '<span class="tag dropped">🚫 已丢弃</span>' : ''}
   </div>
-  <h1 style="font-size:20px">${esc(c.kadian || c.bank_label || '')}</h1>
-  <p class="sub">${esc(c.paper || '')}</p>
   <div class="qtools">
     <button class="qtool ${c.fav ? 'on' : ''}" id="d-fav">${c.fav ? '★ 已收藏' : '☆ 收藏'}</button>
     <button class="qtool ${d.dropped ? 'on' : ''}" id="d-drop" title="丢弃后不再出现在练习中，可随时恢复">${d.dropped ? '↺ 已丢弃 · 点此恢复' : '🚫 丢弃本题'}</button>
@@ -4084,7 +4733,13 @@ async function viewDetail(id, from) {
     <span class="sub qd-pos"><i class="qd-pos-full">${seqFrom === 'wrong' ? '错题本' : '收藏'} · 第 ${pos + 1} / ${seq.length} 题</i><i class="qd-pos-mini">${pos + 1} / ${seq.length}</i></span>
     ${pos < seq.length - 1 ? `<a class="btn" href="${navHref(pos + 1)}">下一题 →</a>` : '<span class="btn disabled" aria-disabled="true">下一题 →</span>'}
   </div>
-  <p class="sub qd-nav-tip">键盘 ← / → 可直接翻上/下一题</p>` : ''}`;
+  <p class="sub qd-nav-tip">键盘 ← / → 可直接翻上/下一题</p>` : ''}
+  </article>`;
+  const backButton = app.querySelector('#detail-back');
+  if (backButton) backButton.onclick = () => {
+    if (history.length > 1) history.back();
+    else location.hash = '#/browse';
+  };
   document.getElementById('d-fav').onclick = async (e) => {
     const on = !c.fav; await POST('/api/fav', { id: c.id, on }); c.fav = on ? 1 : 0;
     const b = document.getElementById('d-fav'); b.classList.toggle('on', !!on); b.textContent = on ? '★ 已收藏' : '☆ 收藏'; refreshSide();
@@ -4137,25 +4792,27 @@ async function viewKadian() {
   const p = new URLSearchParams(); if (m) p.set('module', m); if (cat) p.set('category', cat); p.set('size', '200');
   const res = await API('/api/kadian?' + p);
   app.innerHTML = `
-  <h1>考点导航</h1><p class="sub">按考点聚合，横向对比不同省份的同类考法</p>
-  <div class="filters card">
+  <div class="folio workspace">
+  ${workspaceHead('考点导航', '按考点查找不同年份和地区的同类题。', '#/bank', '题库')}
+  <div class="filters workspace-panel">
     <label class="fld">模块<select id="k-mod"><option value="">全部</option>
       ${BOOT.modules.map(x => `<option ${m === x.module ? 'selected' : ''}>${esc(x.module)}</option>`).join('')}</select></label>
     <label class="fld">大类<select id="k-cat"><option value="">全部</option>
       ${BOOT.categories.filter(c => !m || c.module === m).map(c => `<option ${cat === c.category ? 'selected' : ''} value="${esc(c.category)}">${esc(c.category)}</option>`).join('')}</select></label>
     <button class="btn" id="k-go">筛选</button>
   </div>
-  <div class="grid g2" style="margin-top:16px">
-    ${res.rows.map(r => `<div class="card kd-card" onclick="goKadianBrowse('${enc(r.kd)}')">
-      <div class="row" style="justify-content:space-between"><b>${esc((r.kd || '').split('/').pop().slice(0, 34))}</b><span class="tag">${r.n} 题</span></div>
-      <div class="sub" style="margin:6px 0">${esc(r.module || r.m)}/${esc(r.category || r.c)}</div>
-      ${r.mother ? `<div style="font-size:13px;color:var(--purple)">🧩 ${esc(String(r.mother).replace(/[#*>`]/g, '').slice(0, 120))}…</div>` : ''}
-      </div>`).join('')}
+  <div class="workspace-tiles">
+    ${res.rows.map(r => `<a class="workspace-panel workspace-topic" href="#/browse?kadian=${enc(r.kd)}">
+      <div class="workspace-panel-head"><b>${esc((r.kd || '').split('/').pop())}</b><span class="tag">${r.n} 题</span></div>
+      <div class="sub">${esc(r.module || r.m)} / ${esc(r.category || r.c)}</div>
+      ${r.mother ? `<p class="material-snippet">${esc(String(r.mother).replace(/[#*>`]/g, '').slice(0, 120))}…</p>` : ''}
+      </a>`).join('')}
+  </div>
+  ${res.rows.length ? '' : '<div class="workspace-panel empty">当前筛选条件下没有考点。</div>'}
   </div>`;
   document.getElementById('k-go').onclick = () => { location.hash = '#/kadian?module=' + encodeURIComponent(val('k-mod')) + '&category=' + encodeURIComponent(val('k-cat')); };
 }
 function enc(s) { return encodeURIComponent(s); }
-function goKadianBrowse(kd) { location.hash = '#/browse?kadian=' + kd; }
 
 /* markdown-lite for text fields (they contain html already) */
 function inlineMd(t) { return t || ''; }
@@ -4198,15 +4855,20 @@ async function viewMaterials() {
   const res = await API('/api/materials?size=100');
   MATREFS = res.rows.map(r => r.ref);
   app.innerHTML = `
-  <h1>材料组题</h1><p class="sub">资料分析按同一段材料成组出题，整组一起练最贴近真实考场</p>
-  <div class="grid g2">
-    ${res.rows.map((r, i) => `<div class="card kd-card" onclick="startMat(${i})">
-      <div class="row" style="justify-content:space-between"><b>📄 材料组</b><span class="tag">${r.n} 题</span></div>
-      <div class="sub" style="margin:8px 0;line-height:1.5">${esc(r.snippet)}…</div>
-      <div class="row"><span class="btn sm ghost">整组开练 →</span></div>
-    </div>`).join('')}
+  <div class="folio workspace">
+  ${workspaceHead('材料练习', '选择一份材料，练习与它配套的资料分析题。', '#/learn', '学习')}
+  <div class="workspace-tiles">
+    ${res.rows.map((r, i) => `<article class="workspace-panel material-tile">
+      <div class="workspace-panel-head"><h2>${uiIcon('materials')} 材料组</h2><span class="tag">${r.n} 题</span></div>
+      <p class="material-snippet">${esc(r.snippet)}…</p>
+      <button type="button" class="work-text-link" data-material="${i}">练习这组 ${uiIcon('arrow')}</button>
+    </article>`).join('')}
   </div>
-  ${!res.rows.length ? '<div class="empty">暂无成组材料</div>' : ''}`;
+  ${!res.rows.length ? '<div class="workspace-panel empty">暂无成组材料。</div>' : ''}
+  </div>`;
+  app.querySelectorAll('[data-material]').forEach(button => {
+    button.onclick = () => startMat(Number(button.dataset.material));
+  });
 }
 function startMat(i) { startSession({ mode: 'material', ref: MATREFS[i] }); }
 
@@ -4238,19 +4900,19 @@ async function viewDoubts() {
       ? `还有 ${res.total.toLocaleString()} 题没有复核`
       : `共 ${res.total.toLocaleString()} 题标注了「官方解析可能存在疑点」，逐条复核形成自己的判断`;
   app.innerHTML = `
-  <h1>疑点复核</h1><p class="sub">${subline}</p>
-  <p class="sub" style="margin-top:-6px">答题页工具栏的「⚑ 标记」只是本组内的临时书签，退出即清；这里记录的是被标注为「解析存疑」的题目及你的复核结论。</p>
-  <div class="chipset">
+  <div class="folio workspace">
+  ${workspaceHead('疑点复核', subline, '#/bank', '题库')}
+  <div class="workspace-query-row"><div class="chipset" aria-label="复核范围">
     <a class="btn sm ${!only ? '' : 'ghost'}" href="${mk({ only: '', page: 1 })}">全部疑点</a>
     <a class="btn sm ${only === 'pending' ? '' : 'ghost'}" href="${mk({ only: 'pending', page: 1 })}">仅看待复核</a>
     <a class="btn sm ${only === 'mine' ? '' : 'ghost'}" href="${mk({ only: 'mine', sort: 'time', page: 1 })}">我标记过的${mineN ? `（${mineN}）` : ''}</a>
   </div>
-  <div class="chipset" style="margin-top:-4px">
-    <span class="sub" style="margin:0 6px 0 0">排序</span>
+  <div class="chipset" aria-label="疑点排序">
+    <span class="sub">排序</span>
     <a class="btn sm ${sort !== 'time' ? '' : 'ghost'}" href="${mk({ sort: '', page: 1 })}">按模块</a>
     <a class="btn sm ${sort === 'time' ? '' : 'ghost'}" href="${mk({ sort: 'time', page: 1 })}">按标记时间</a>
-  </div>
-  ${res.rows.length ? res.rows.map(r => `<div class="card" style="margin-bottom:12px">
+  </div></div>
+  ${res.rows.length ? res.rows.map(r => `<article class="workspace-panel doubt-item">
     <div class="qhead">
       <span class="tag">${esc(r.module)}/${esc(r.category)}</span>
       <span class="tag">${esc(r.region)} ${esc(r.year)}</span>
@@ -4265,14 +4927,15 @@ async function viewDoubts() {
       <button class="btn sm ${r.ds_status === 'resolved' ? 'ghost' : 'ok'}" onclick="markDoubt(${r.id}, '${r.ds_status === 'resolved' ? '' : 'resolved'}', this)">
         ${r.ds_status === 'resolved' ? '撤销复核标记' : '✓ 标记已复核'}</button>
     </div>
-  </div>`).join('') : `<div class="empty"><div class="big">🔍</div>
+  </article>`).join('') : `<div class="workspace-panel empty">
     <h2>${only === 'mine' ? '还没有标记过疑点' : '没有符合条件的题'}</h2>
     <p>${only === 'mine' ? '在题目详情或解析页点「⚑ 标记疑点已复核」，记录会带着时间出现在这里。' : '换个筛选条件看看。'}</p>
     <a class="btn" href="${mk({ only: '', sort: '', page: 1 })}">看全部疑点</a></div>`}
   ${res.total > 20 ? `<div class="pager">
     ${page > 1 ? `<a class="btn ghost" href="${mk({ page: page - 1 })}">← 上一页</a>` : ''}
     <span>第 ${page} 页 · 共 ${Math.ceil(res.total / 20)} 页</span>
-    ${page * 20 < res.total ? `<a class="btn ghost" href="${mk({ page: page + 1 })}">下一页 →</a>` : ''}</div>` : ''}`;
+    ${page * 20 < res.total ? `<a class="btn ghost" href="${mk({ page: page + 1 })}">下一页 →</a>` : ''}</div>` : ''}
+  </div>`;
 }
 async function markDoubt(id, status, btn) {
   await POST('/api/doubt', { id, status });
@@ -4312,10 +4975,13 @@ async function viewExam() {
   let papersFor = '';
 
   app.innerHTML = `
-  <h1>模拟考试</h1><p class="sub">国考 / 省考两种模式 · 固定「先答后对」，交卷才判分 · 答题界面与练习页完全一致</p>
-  <div class="card" id="e-cfg" style="max-width:700px"></div>
-  <h2>模考记录</h2>
-  <div class="card" style="padding:0;overflow:auto" id="e-hist"><div class="loading">加载历史…</div></div>`;
+  <div class="folio workspace">
+    ${workspaceHead('模拟考试', '国考与省考均为先答后对，交卷后查看成绩。', '#/learn', '学习')}
+    <div class="workspace-exam-grid">
+      <section class="workspace-panel"><h2>组卷设置</h2><div id="e-cfg"></div></section>
+      <section class="workspace-panel"><h2>模考记录</h2><div class="workspace-scroll" id="e-hist"><div class="loading">加载历史…</div></div></section>
+    </div>
+  </div>`;
 
   const subOf = () => (ruleOf(ch.type).subs.find(s => s.id === ch.sub) || ruleOf(ch.type).subs[0] || {});
 
@@ -4431,7 +5097,7 @@ function fmt(s) { const m = Math.floor(s / 60), r = s % 60; return (m < 10 ? '0'
 /* ---------- stats ---------- */
 /* ---------- 今日回溯：按组回看今天练过的每一道题 ---------- */
 const RV_MODE = Object.assign({}, MODE_LABEL, { ids: '复盘标记', legacy: '旧记录', review: '复习到期' });
-const PRACTICE_TITLE = { mix: '练习新题', review: '复习到期', wrong: '错题重练', wrongredo: '错题重练', fav: '收藏练习', material: '材料组题', ids: '复盘标记', exam: '模拟考试' };
+const PRACTICE_TITLE = { new: '练习新题', mix: '练习新题', review: '复习到期', wrong: '错题重练', wrongredo: '错题重练', fav: '收藏练习', material: '材料组题', ids: '复盘标记', exam: '模拟考试' };
 function rvDay(off) {
   const d = new Date(); d.setDate(d.getDate() - off);
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -4466,7 +5132,7 @@ function rvGroupCard(g) {
   const acc = answered ? Math.round((g.right_n || 0) / answered * 100) : 0;
   const done = g.state === 'done';
   const aborted = g.state === 'aborted';
-  const canDel = !g.legacy;                       // 交卷的组也能删：误触交卷、点错组都能撤回
+  const canDel = !VIEWAS && !g.legacy;            // 只允许本人删除自己的分组
   const stateTag = g.legacy ? '<span class="tag" style="color:var(--ink-3)">旧记录 · 未保存选项</span>'
     : (done ? '<span class="tag">已交卷</span>'
       : aborted ? '<span class="tag" style="color:var(--bad)">已放弃</span>'
@@ -4536,25 +5202,30 @@ function rvItemsHtml(g, items) {
 async function viewToday() {
   const q = new URLSearchParams(location.hash.split('?')[1] || '');
   const want = q.get('date') || '';
+  const fromLearn = q.get('from') === 'learn';
+  const selectedGroup = q.get('gid');
   loading('整理练习记录…');
+  const pending = app.firstElementChild;
   let d;
   try { d = await API('/api/practice/today' + (want ? '?date=' + encodeURIComponent(want) : '')); }
-  catch (e) { return fatal(e); }
+  catch (e) { if (pending === app.firstElementChild) fatal(e); return; }
+  if (pending !== app.firstElementChild) return;
   const sum = d.summary || {}, groups = d.groups || [];
   const acc = sum.answered ? Math.round((sum.right || 0) / sum.answered * 100) : 0;
   const days = [0, 1, 2, 3, 4, 5, 6].map(rvDay);
+  if (!days.includes(d.date)) days.push(d.date);
   const isToday = d.date === rvDay(0);
   app.innerHTML = `
-  <h1>${isToday ? '今日回溯' : rvDayLabel(d.date) + '回溯'}</h1>
+  ${workspaceHead(isToday ? '今日回溯' : rvDayLabel(d.date) + '回溯', '按组查看作答、正确率与用时。', fromLearn ? '#/learn' : '#/', fromLearn ? '学习' : '总览')}
   <p class="sub">按组回看练过的每一道题：当时选了什么、对没对、用了多久。先答后对模式记录的是<b>交卷对答案那一刻</b>的状态。中途退出没交卷的组会标为「未完成」、放弃的组标「已放弃」，点组头右侧的 <b>删除</b> 可以清掉任意一组（含误触交卷的），删掉的题回到未作答、以后还能当新题抽到；丢弃的题会标「已丢弃」，不计入题数与正确率。</p>
-  <div class="rv-days">${days.map((day, i) => `<a class="rv-day ${day === d.date ? 'on' : ''}" href="#/today${i === 0 ? '' : '?date=' + day}">${rvDayLabel(day)}</a>`).join('')}</div>
+  <div class="rv-days">${days.map(day => `<a class="rv-day ${day === d.date ? 'on' : ''}" href="#/today?${buildQ({ date: day, from: fromLearn ? 'learn' : '' })}">${rvDayLabel(day)}</a>`).join('')}</div>
   <div class="grid g4 rv-sum">
     <div class="card kpi brand"><div class="n">${sum.groups || 0}</div><div class="l">练习组数</div></div>
     <div class="card kpi" title="今日完成（已作答判分）的题数，和总览面板的「今日已练习」同一口径；同一道题在不同组各做一次算两题"><div class="n">${sum.answered || 0}</div><div class="l">完成题数</div></div>
     <div class="card kpi ok"><div class="n">${acc}%</div><div class="l">正确率 (${sum.right || 0}/${sum.answered || 0})</div></div>
     <div class="card kpi warn" title="逐题作答用时合计；看解析的时间不算在内，见下面一行"><div class="n">${durTight(sum.ms || 0)}</div><div class="l">答题用时</div></div>
   </div>
-  <p class="sub" style="margin:8px 0 0">学习时长合计 <b>${durTight(sum.study_ms || 0)}</b>（含看解析 ${durTight(sum.study_analysis_ms || 0)}），与总览的「今日学习时长」同一口径。</p>
+  <p class="sub" style="margin:8px 0 0">学习时长合计 <b>${durTight(sum.study_ms || 0)}</b>（含看解析 ${durTight(sum.study_analysis_ms || 0)}）。</p>
   ${(sum.questions || 0) > (sum.answered || 0)
       ? `<p class="sub" style="margin:10px 0 0">本页 ${sum.questions} 个题位中 <b>${sum.answered}</b> 题已完成，剩下 ${sum.questions - sum.answered} 题没作答（含中途退出、没交卷的组），在下面的组里能看到是哪几道。</p>` : ''}
   <div class="rv-list">
@@ -4645,6 +5316,15 @@ async function viewToday() {
       };
     };
   });
+  if (selectedGroup) {
+    const selected = [...app.querySelectorAll('.rv-g')].find(box => box.dataset.gid === selectedGroup);
+    const head = selected?.querySelector('.rv-g-head');
+    if (head) {
+      head.click();
+      head.focus({ preventScroll: true });
+      head.scrollIntoView({ block: 'start' });
+    }
+  }
 }
 
 /* ===== 正确率：首次作答 vs 复习 =====
@@ -4657,12 +5337,13 @@ function kgDay(dt) {
 function accPct(a) { return a && a.n ? Math.round(a.c / a.n * 100) : null; }
 
 /* 折线：每日首次正确率 + 7 日题量加权平滑 + 当天题量背景柱 */
-function accLineSvg(days) {
+function accLineSvg(days, width) {
   const pts = (days || []).filter(d => d.n > 0);
   if (!pts.length) return '<div class="acc-empty">这段时间还没有首次作答记录</div>';
   // 窄屏换一套更小的坐标系：同样的 12px 文字在 720 宽的画布里缩到手机只有 6px
-  const narrow = (window.innerWidth || 1024) < 620;
-  const W = narrow ? 384 : 720, H = narrow ? 196 : 206;
+  const narrow = width < 620;
+  const W = narrow ? Math.max(280, Math.round(width)) : 720;
+  const H = narrow ? 156 : 206;
   const PL = narrow ? 28 : 34, PR = narrow ? 10 : 14, PT = 12, PB = 22;
   const iw = W - PL - PR, ih = H - PT - PB;
   const ts = s => new Date(s + 'T00:00:00').getTime();
@@ -4730,7 +5411,7 @@ function accPairList(firstList, reviewList, limit) {
 }
 
 /* 天 × 模块（大类）矩阵：颜色分 5 档，格子里写当天该模块的首次正确率 */
-function accMatrix(srcRows, days, totalList, limit) {
+function accMatrix(srcRows, days, totalList, limit, labelWidth) {
   const cellOf = {}, tot = {};
   (srcRows || []).forEach(r => { (cellOf[r.k] = cellOf[r.k] || {})[r.d] = r; });
   (totalList || []).forEach(r => tot[r.k] = r);
@@ -4752,44 +5433,22 @@ function accMatrix(srcRows, days, totalList, limit) {
     const t = tot[k];
     return `<div class="acc-mname" title="${esc(k)}"><em>${esc(k)}</em>${t ? `<span>${Math.round(t.acc)}%</span>` : ''}</div>${cells}`;
   }).join('');
-  const labelW = (window.innerWidth || 1024) < 620 ? 104 : 136;
-  return `<div class="acc-matrix" style="grid-template-columns:${labelW}px repeat(${days.length},minmax(26px,1fr))">${head}${body}</div>`;
+  return `<div class="acc-matrix" style="grid-template-columns:${labelWidth}px repeat(${days.length},minmax(0,1fr))">${head}${body}</div>`;
 }
 
-async function viewStats() {
-  loading('统计中…');
-  await stSettle();                 // 同上：学习时长先落库再取数
-  const [st, heat, sk, accv, weak, tstat] = await Promise.all([
-    API('/api/stats'), API('/api/heatmap?days=180'), API('/api/streak'), API('/api/accuracy/v2'), API('/api/weak'),
-    API('/api/study-time/stat?days=14').catch(() => null),
-  ]);
-  const hm = {}; heat.days.forEach(d => hm[d.d] = d.n);
-  const cells = [];
-  const todayD = new Date();
-  const N = 182;
-  const start = new Date(todayD); start.setDate(start.getDate() - (N - 1));
-  // align start to Sunday
-  start.setDate(start.getDate() - start.getDay());
-  // 8 档分级：按「真正练过的那些天」的分位切刀，颜色跟着自己的节奏走，
-  // 不再被固定阈值（1/5/10/20）压成一大片同色——练 3 题和练 19 题也能看出差别。
-  const activeN = heat.days.map(d => d.n).filter(n => n > 0).sort((a, b) => a - b);
-  const qv = p => activeN.length ? activeN[Math.min(activeN.length - 1, Math.max(0, Math.round(p * (activeN.length - 1))))] : 1;
-  const cuts = [1, qv(.15), qv(.30), qv(.43), qv(.55), qv(.68), qv(.80), qv(.92)];   // 8 刀 → 8 档
-  for (let i = 1; i < cuts.length; i++) if (cuts[i] <= cuts[i - 1]) cuts[i] = cuts[i - 1] + 1;
-  const lvOf = n => { let lv = 0; for (const c of cuts) { if (n >= c) lv++; else break; } return Math.min(8, lv); };
-  const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const pad2 = n => String(n).padStart(2, '0');
-  for (let d = new Date(start); d <= todayD; d.setDate(d.getDate() + 1)) {
-    // 用本地日期做键：toISOString 是 UTC，东八区凌晨会整体错一天
-    const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-    const n = hm[key] || 0;
-    const lv = lvOf(n);
-    const tip = n ? `${key} ${WD[d.getDay()]} · 练了 ${n} 题` : `${key} ${WD[d.getDay()]} · 没练`;
-    cells.push(`<div class="heat-cell l${lv}" title="${tip}" aria-label="${tip}"></div>`);
+async function viewAccuracy(panel) {
+  panel.innerHTML = '<p class="sub">正在加载正确率…</p>';
+  let accv;
+  try {
+    accv = await API('/api/accuracy/v2');
+  } catch (e) {
+    if (!panel.isConnected) return;
+    panel.innerHTML = '<p class="sub">暂时无法加载正确率。</p><button type="button" class="btn ghost">重试</button>';
+    panel.querySelector('button').onclick = () => viewAccuracy(panel);
+    return;
   }
-  const heatDays = activeN.length, heatMax = activeN.length ? activeN[activeN.length - 1] : 0;
-  const heatTotal = activeN.reduce((a, b) => a + b, 0);
-  const goalPct = sk.goal ? Math.min(100, Math.round(sk.today / sk.goal * 100)) : 0;
+  if (!panel.isConnected) return;
+  panel.removeAttribute('aria-live');
   // ---- 正确率口径：首次 vs 复习（见 accLineSvg 上方注释） ----
   const F = accv.first || {}, R = accv.review || {};
   const fAcc = accPct(F), rAcc = accPct(R);
@@ -4802,21 +5461,11 @@ async function viewStats() {
   };
   const w30 = winAgg(dayOf(30), dayOf(0)), wPrev = winAgg(dayOf(60), dayOf(30));
   const accDelta = w30 && wPrev ? w30.acc - wPrev.acc : null;
-  const mCols = (window.innerWidth || 1024) < 620 ? 8 : 14;   // 手机放不下 14 天，收成 8 天免得横向滚动
-  const mDays = [];                              // 矩阵的列：最近 N 天（含今天）
-  for (let i = mCols - 1; i >= 0; i--) mDays.push(dayOf(i));
   const chartDays = r => (F.by_day || []).filter(x => x.d >= dayOf(r - 1));
 
-  app.innerHTML = `
-  <h1>数据统计</h1><p class="sub">学习节奏 · 正确率 · 薄弱考点，一眼看清</p>
-  <div class="grid g4">
-    <div class="card kpi ok"><div class="n">${sk.current}</div><div class="l">🔥 连续打卡(天)</div></div>
-    <div class="card kpi purple"><div class="n">${sk.best}</div><div class="l">🏆 最长连续(天)</div></div>
-    <div class="card kpi brand"><div class="n">${st.studied_today}</div><div class="l">✅ 今日已练</div></div>
-    <div class="card kpi warn"><div class="n">${st.wrong}</div><div class="l">📕 错题总数</div></div>
-  </div>
-  <h2>正确率 · 首次作答</h2>
-  <div class="card acc-card">
+  panel.innerHTML = `
+  <section class="folio-widget folio-accuracy" aria-labelledby="folio-accuracy-title">
+    <div class="folio-panel-head"><h3 id="folio-accuracy-title">正确率</h3></div>
     <div class="acc-kpis">
       <div class="acc-kpi"><span class="lab">首次正确率</span>
         <b>${fAcc === null ? '—' : fAcc + '<i>%</i>'}</b>
@@ -4838,89 +5487,84 @@ async function viewStats() {
         <button type="button" class="seg-btn" data-r="120">120 天</button>
       </div>
     </div>
-    <div id="acc-chart">${accLineSvg(chartDays(60))}</div>
+    <div id="acc-chart"></div>
     <div class="acc-legend"><span class="lg"><i class="ln"></i>每日首次</span><span class="lg"><i class="sm"></i>7 日平滑</span><span class="lg"><i class="br"></i>当天首次题量</span></div>
     <p class="acc-note">首次 = 每道题第一次做时的客观对错（复习不计）；复习 = 复习时重新选选项的对错。直接看答案的题不进统计，两个数字互不干扰。</p>
-  </div>
-  <h2>各模块 / 各大类正确率</h2>
-  <div class="card">
+  </section>
+  <section class="folio-widget folio-accuracy-pairs" aria-labelledby="folio-pairs-title">
+    <div class="folio-panel-head"><h3 id="folio-pairs-title">各模块 / 各大类正确率</h3></div>
     <div class="seg" id="acc-dim" role="group" aria-label="统计维度">
       <button type="button" class="seg-btn on" data-d="module">按模块</button>
       <button type="button" class="seg-btn" data-d="category">按大类</button>
     </div>
-    <div id="acc-pairs" style="margin-top:14px">${accPairList(F.by_module, R.by_module, 12)}</div>
+    <div id="acc-pairs">${accPairList(F.by_module, R.by_module, 12)}</div>
     <div class="acc-legend"><span class="lg"><i class="ln solid"></i>首次正确率</span><span class="lg"><i class="mk"></i>复习正确率（同一标尺上的位置）</span></div>
-  </div>
-  <h2>按天 · 各模块首次正确率</h2>
-  <div class="card">
+  </section>
+  <section class="folio-widget folio-accuracy-days" aria-labelledby="folio-accuracy-days-title">
+    <div class="folio-panel-head"><h3 id="folio-accuracy-days-title">按天查看首次正确率</h3></div>
     <div class="seg" id="acc-heat-dim" role="group" aria-label="矩阵维度">
       <button type="button" class="seg-btn on" data-d="module">按模块</button>
       <button type="button" class="seg-btn" data-d="category">按大类</button>
     </div>
-    <div class="acc-matrix-wrap" id="acc-heat" style="margin-top:14px">${accMatrix(F.by_day_module, mDays, F.by_module, 8)}</div>
+    <div class="acc-matrix-wrap" id="acc-heat"></div>
     <div class="acc-legend"><span class="lg">首次正确率</span>
       <span class="lg"><i class="sw a1"></i>＜50%</span><span class="lg"><i class="sw a2"></i>50–64</span>
       <span class="lg"><i class="sw a3"></i>65–79</span><span class="lg"><i class="sw a4"></i>≥80%</span>
       <span class="lg tip">格内数字 = 当天该模块的首次正确率（1–2 题的格子已调淡）</span></div>
-  </div>
-  <div class="grid g2" style="margin-top:16px">
-    <div class="card kpi brand time" title="今日学习时长 = 做题 + 看解析 + 复习：${durText(st.today_ms)}"><div class="n">${durHtml(st.today_ms)}</div><div class="l">⏱️ 今日学习时长</div>${tpLine(st.today_parts, st.today_ms)}</div>
-    <div class="card kpi purple time" title="累计学习时长（做题 + 看解析 + 复习）：${durText(st.total_ms)}"><div class="n">${durHtml(st.total_ms)}</div><div class="l">⏳ 总学习时长</div>${tpLine(st.total_parts, st.total_ms)}</div>
-  </div>
-  <h2>⏱ 学习时长构成</h2>
-  ${timeStatHtml(tstat, 14)}
-  <div class="card" style="margin-top:16px">
-    <div class="ring-row">
-      <div class="ring" style="--v:${goalPct}"><div class="in"><b>${sk.today}/${sk.goal}</b><span>今日目标</span></div></div>
-      <div>
-        <h2 style="margin:0 0 8px">每日目标</h2>
-        <p class="sub" style="margin:0 0 12px">当前每天目标 <b>${sk.goal}</b> 题</p>
-        <div class="row">
-          <input id="g-in" type="number" min="1" max="500" value="${sk.goal}" style="width:100px">
-          <button class="btn sm" id="g-set">更新目标</button>
-        </div>
-      </div>
-    </div>
-  </div>
-  <h2>练习热力图（近半年）</h2>
-  <div class="card">
-    <div class="heat-sum">${heatDays} 天有练习 · 共 ${heatTotal.toLocaleString()} 题 · 最猛的一天 ${heatMax} 题</div>
-    <div class="heat-wrap"><div class="heat-grid">${cells.join('')}</div></div>
-    <div class="heat-legend">少
-      <span class="heat-cell"></span><span class="heat-cell l1"></span><span class="heat-cell l2"></span><span class="heat-cell l3"></span><span class="heat-cell l4"></span><span class="heat-cell l5"></span><span class="heat-cell l6"></span><span class="heat-cell l7"></span><span class="heat-cell l8"></span>
-      多 <span class="heat-legend-tip">每格一天，颜色越暖表示当天练得越多</span></div>
-  </div>
-  <h2>薄弱考点（错误 / 遗忘最多）</h2>
-  <div class="grid g2">
-    ${weak.rows.slice(0, 12).map(r => `<div class="card kd-card" onclick="goKadianBrowse('${enc(r.kd)}')">
-      <div class="row" style="justify-content:space-between"><b>${esc((r.kd || '').split('/').pop().slice(0, 26))}</b><span class="tag">${esc(r.m)}</span></div>
-      <div class="sub" style="margin:6px 0">做过 ${r.seen} · 对 ${r.c || 0} 错 ${r.w || 0} · 遗忘 ${r.lp || 0}</div>
-      <div class="bar"><i style="width:${r.acc}%;background:linear-gradient(90deg,var(--bad),var(--warn))"></i></div>
-      <div class="sub" style="margin:4px 0 0">正确率 ${r.acc}%</div>
-    </div>`).join('') || '<div class="sub">还没有练过错题，暂无薄弱点</div>'}
-  </div>`;
-  // 正确率三块图的切换：只换视图，不重新取数
-  const bindSeg = (sel, fn) => document.querySelectorAll(sel + ' .seg-btn').forEach(b => {
-    b.onclick = () => {
-      document.querySelectorAll(sel + ' .seg-btn').forEach(x => x.classList.toggle('on', x === b));
-      fn(b.dataset.r || b.dataset.d);
-    };
+  </section>`;
+  // 按组件宽度绘图，切换筛选或改变窗口尺寸不重新取数。
+  const chart = panel.querySelector('#acc-chart');
+  const matrix = panel.querySelector('#acc-heat');
+  let range = 60, matrixDim = 'module';
+  let prevChartWidth, prevMatrixCols, prevLabelWidth;
+  const drawChart = (force = false) => {
+    const width = chart.clientWidth;
+    if (!width || (!force && width === prevChartWidth)) return;
+    prevChartWidth = width;
+    chart.innerHTML = accLineSvg(chartDays(range), width);
+  };
+  const drawMatrix = (force = false) => {
+    const width = matrix.clientWidth;
+    if (!width) return;
+    const labelWidth = width < 400 ? 86 : 110;
+    const columns = Math.max(4, Math.min(14, Math.floor((width - labelWidth - 3) / 34)));
+    if (!force && columns === prevMatrixCols && labelWidth === prevLabelWidth) return;
+    prevMatrixCols = columns;
+    prevLabelWidth = labelWidth;
+    const days = Array.from({ length: columns }, (_, i) => dayOf(columns - 1 - i));
+    matrix.innerHTML = matrixDim === 'module'
+      ? accMatrix(F.by_day_module, days, F.by_module, 8, labelWidth)
+      : accMatrix(F.by_day_category, days, F.by_category, 10, labelWidth);
+  };
+  const observer = new ResizeObserver(() => {
+    if (!panel.isConnected) { observer.disconnect(); return; }
+    drawChart();
+    drawMatrix();
   });
-  bindSeg('#acc-range', r => { document.getElementById('acc-chart').innerHTML = accLineSvg(chartDays(+r)); });
+  drawChart();
+  drawMatrix();
+  observer.observe(chart);
+  observer.observe(matrix);
+  const bindSeg = (selector, onChange) => {
+    const buttons = panel.querySelectorAll(selector + ' .seg-btn');
+    buttons.forEach(button => {
+      button.setAttribute('aria-pressed', String(button.classList.contains('on')));
+      button.onclick = () => {
+        buttons.forEach(other => {
+          other.classList.toggle('on', other === button);
+          other.setAttribute('aria-pressed', String(other === button));
+        });
+        onChange(button.dataset.r || button.dataset.d);
+      };
+    });
+  };
+  bindSeg('#acc-range', r => { range = Number(r); drawChart(true); });
   bindSeg('#acc-dim', dim => {
-    document.getElementById('acc-pairs').innerHTML = dim === 'module'
+    panel.querySelector('#acc-pairs').innerHTML = dim === 'module'
       ? accPairList(F.by_module, R.by_module, 12)
       : accPairList((F.by_category || []).filter(x => x.n >= 8), R.by_category, 14);
   });
-  bindSeg('#acc-heat-dim', dim => {
-    document.getElementById('acc-heat').innerHTML = dim === 'module'
-      ? accMatrix(F.by_day_module, mDays, F.by_module, 8)
-      : accMatrix(F.by_day_category, mDays, F.by_category, 10);
-  });
-  document.getElementById('g-set').onclick = async () => {
-    const v = Math.max(1, Math.min(500, +document.getElementById('g-in').value || GOAL_DEFAULT));
-    await POST('/api/goal', { value: v }); viewStats();
-  };
+  bindSeg('#acc-heat-dim', dim => { matrixDim = dim; drawMatrix(true); });
 }
 
 async function initUserBackupSettings() {
@@ -5133,99 +5777,170 @@ async function initAdminSettings() {
 
 /* ---------- settings ---------- */
 async function viewSettings() {
+  const routeHash = location.hash;
   const paceD = await API('/api/review/plan').catch(() => null);
+  if (location.hash !== routeHash) return;
   const pacing = (paceD && paceD.pacing) || 'std';
+  REVIEW_PREFS = (paceD && paceD.review_settings) || REVIEW_PREFS;
+  const reviewCfg = REVIEW_PREFS;
+  const palette = getPalette();
+  const settingsSections = [
+    ['appearance', '外观', 'sun'], ['study', '学习', 'study'],
+    ['backup', '数据与备份', 'materials'],
+    ...(ME?.role === 'admin' ? [['admin', '管理', 'settings']] : []),
+    ['account', '账号与同步', 'coach'],
+  ];
+  const sectionHead = (id, description) => {
+    const [, title, icon] = settingsSections.find(entry => entry[0] === id);
+    return `<header class="settings-heading"><span class="work-icon">${uiIcon(icon)}</span>
+      <div><h2 tabindex="-1">${title}</h2><p class="sub">${description}</p></div></header>`;
+  };
   const PACE_TIP = {
     tight: '紧凑 ×0.7：间隔更短，重见频率高，适合考前冲刺期。',
-    std: '标准 ×1.0：熟悉隔 4 天、一般隔 2 天、困难隔 1 天，之后按掌握度指数拉长。',
+    std: '标准 ×1.0：首次间隔按设置值（当前默认忘记 1 天、困难 1 天、一般 3 天、熟悉 5 天），之后按掌握度指数增长。',
     loose: '舒缓 ×1.6：间隔更长，每天复习压力小，适合时间紧张的备考期。',
   };
+  const settingsNav = `<nav class="settings-index" aria-label="设置分类">
+    ${settingsSections.map(([id, label, icon]) => `<button type="button" data-setting-target="prefs-${id}"${id === 'appearance' ? ' aria-current="location"' : ''}>${uiIcon(icon)}<span>${label}</span></button>`).join('')}
+  </nav>`;
   app.innerHTML = `
-  <h1>设置</h1><p class="sub">外观与学习习惯</p>
-  <div class="card" style="max-width:640px">
-    <h2 style="margin-top:0">外观</h2>
-    <div class="row" style="justify-content:space-between;margin:14px 0">
-      <span>主题（点击循环：暗色 → 亮色 → 跟随系统）</span>
-      <button class="btn ghost" id="st-theme">当前：<b id="st-theme-name"></b></button>
-    </div>
-    <div style="margin:14px 0">
-      <div class="sub" style="margin-bottom:8px">字号</div>
-      <div class="row" id="st-fonts">
-        ${[14, 15, 16, 17, 18, 19].map(px => `<button class="qtool" data-px="${px}" style="font-size:${px}px">${px}</button>`).join('')}
+  <div class="folio workspace folio-settings">
+  ${workspaceHead('设置', '', '', '', settingsNav)}
+  <div class="settings-layout">
+  <div class="settings-content">
+  <section class="settings-section" id="prefs-appearance" aria-label="外观">
+    ${sectionHead('appearance', '调整主题、字号和页面布局。')}
+    <div class="settings-grid">
+    <div class="workspace-panel settings-panel">
+    <fieldset class="settings-fieldset" id="st-theme">
+      <legend>显示模式</legend>
+      <div class="settings-options">
+        ${[['light', '浅色'], ['dark', '深色'], ['auto', '跟随系统']].map(([id, label]) => `<label><input type="radio" name="settings-theme" value="${id}"${id === getTheme() ? ' checked' : ''}><span>${label}</span></label>`).join('')}
+      </div>
+    </fieldset>
+    <div class="settings-preview" aria-hidden="true">
+      <span class="settings-preview-rail">${uiIcon('home')}${uiIcon('study')}${uiIcon('settings')}</span>
+      <div class="settings-preview-body"><span class="settings-preview-label">界面预览</span>
+        <strong>开始练习</strong><small>选择模块，继续备考</small>
+        <span class="settings-preview-chip">新题练习 ${uiIcon('arrow')}</span>
       </div>
     </div>
-    <div class="row" style="justify-content:space-between;margin:14px 0">
-      <span>专注模式（隐藏侧栏，居中窄列）</span>
-      <button class="btn ghost" id="st-focus"></button>
+    <fieldset class="settings-fieldset" id="st-fonts">
+      <legend>界面字号</legend>
+      <div class="settings-options settings-font-options">
+        ${[14, 15, 16, 17, 18, 19].map(px => `<label><input type="radio" name="settings-font" value="${px}" aria-label="${px} 像素"${px === getFont() ? ' checked' : ''}><span>${px}</span></label>`).join('')}
+      </div>
+    </fieldset>
     </div>
-    <div class="row" id="st-navfit-row" style="justify-content:space-between;margin:14px 0">
-      <span>收起左侧功能栏（内容区更宽 · 快捷键 Ctrl+B）</span>
-      <button class="btn ghost" id="st-navfit"></button>
+    <div class="workspace-panel settings-panel">
+    <fieldset class="palette-picker" id="st-palette">
+      <legend>界面配色</legend>
+      <p class="sub settings-palette-note">先选色系，再从 3×3 色卡中挑选。色卡由浅到深展示主题色，选择后立即预览。</p>
+      <div class="palette-family-tabs" role="tablist" aria-label="配色色系">
+        ${PALETTE_FAMILIES.map(([family, items]) => {
+          const active = items.some(([id]) => id === palette);
+          return `<button type="button" class="palette-family-tab${active ? ' is-active' : ''}" role="tab" aria-selected="${active}" data-palette-family="${family}">${family}</button>`;
+        }).join('')}
+      </div>
+      <div class="palette-panels">
+        ${PALETTE_FAMILIES.map(([family, items]) => {
+          const active = items.some(([id]) => id === palette);
+          return `<div class="palette-family-panel" role="tabpanel" aria-label="${family}色系配色" data-palette-panel="${family}"${active ? '' : ' hidden'}>
+            <div class="palette-family-row" role="group" aria-label="${family}配色">
+              ${items.map(([id, name]) => `
+                <label class="palette-choice" data-palette-swatch="${id}" title="${name}">
+                  <input type="radio" name="interface-palette" value="${id}" aria-label="${name}"${id === palette ? ' checked' : ''}>
+                  <span class="palette-option">
+                    <span class="palette-preview" aria-hidden="true"></span>
+                    <span class="palette-caption">${name}</span>
+                    <span class="palette-check" aria-hidden="true"></span>
+                  </span>
+                </label>`).join('')}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </fieldset>
     </div>
-  </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">🧭 左侧功能栏排序</h2>
-    <p class="sub" style="margin:0 0 12px">把常用的放到最上面。电脑端（左侧竖栏）和手机端（顶部横条）用<b>同一份顺序</b>，并随账号同步到其它设备；点 ↑ ↓ 立即生效，点错了可以恢复默认。</p>
-    <div id="st-navorder" class="navorder"></div>
-    <div class="row" style="margin-top:10px">
-      <button class="btn ghost" id="st-navorder-reset">恢复默认顺序</button>
-      <span class="sub" style="margin:0" id="st-navorder-tip"></span>
+    <div class="workspace-panel settings-wide settings-toggle-panel">
+      <div class="settings-toggle-row"><div><h3 id="st-focus-title">专注模式</h3><p class="sub">隐藏侧栏，正文居中。</p></div>
+        <button type="button" class="settings-switch" id="st-focus" role="switch" aria-labelledby="st-focus-title" aria-checked="false"></button></div>
+      <div class="settings-toggle-row" id="st-navfit-row"><div><h3 id="st-navfit-title">收起桌面侧栏</h3><p class="sub">为内容区腾出空间 · Ctrl+B</p></div>
+        <button type="button" class="settings-switch" id="st-navfit" role="switch" aria-labelledby="st-navfit-title" aria-checked="false"></button></div>
     </div>
-  </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">答题模式</h2>
+    </div>
+  </section>
+  <section class="settings-section" id="prefs-study" aria-label="学习">
+    ${sectionHead('study', '设置每日目标、答题习惯与复习节奏。')}
+    <div class="settings-grid">
+    <form class="workspace-panel settings-wide settings-goal" id="st-num-form">
+      <h3>做题数量</h3>
+      <p class="sub">每组题量用于新练习，每日目标统计全天完成的题量。</p>
+      <div class="settings-goal-fields">
+        <label class="fld">每组题量<input id="st-size" type="number" min="1" max="200" required value="${loadSessionSize()}"></label>
+        <label class="fld">每日目标<input id="st-goal" type="number" min="1" max="500" required></label>
+        <button class="btn" id="st-num-save" type="submit" disabled>保存题量</button>
+      </div>
+      <p class="sub" id="st-goal-cur" role="status">正在读取每日目标…</p>
+    </form>
+    <div class="workspace-panel settings-panel">
+    <h3>答题模式</h3>
     <div class="seg" id="st-amode" role="radiogroup" aria-label="答题模式">
       <button type="button" class="seg-btn ${getAnswerMode() === 'instant' ? 'on' : ''}" data-m="instant" role="radio" aria-checked="${getAnswerMode() === 'instant'}">边答边对</button>
       <button type="button" class="seg-btn ${getAnswerMode() === 'deferred' ? 'on' : ''}" data-m="deferred" role="radio" aria-checked="${getAnswerMode() === 'deferred'}">先答后对</button>
     </div>
     <p class="sub" id="st-amode-tip" style="margin:10px 0 0">${ANSWER_MODE_TIP[getAnswerMode()]}</p>
   </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">复习节奏</h2>
-    <p class="sub" style="margin:0 0 12px">掌握越牢间隔拉得越长；四档自评的首学间隔已拉开（熟悉 4 天 / 一般 2 天 / 困难 1 天），这里再整体缩放所有间隔。</p>
+  <div class="workspace-panel settings-panel">
+    <h3>复习节奏</h3>
     <div class="seg" id="st-pace" role="radiogroup" aria-label="复习节奏">
       ${[['tight', '紧凑'], ['std', '标准'], ['loose', '舒缓']].map(([v, n]) =>
       `<button type="button" class="seg-btn ${pacing === v ? 'on' : ''}" data-p="${v}" role="radio" aria-checked="${pacing === v}">${n}</button>`).join('')}
     </div>
     <p class="sub" id="st-pace-tip" style="margin:10px 0 0">${PACE_TIP[pacing]}</p>
   </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">做题数量</h2>
-    <p class="sub" style="margin:0 0 12px">两项分开设置：每组题量决定一次练习抽多少题，每日目标是当天的总题量。默认每组 <b>${SESSION_SIZE_DEFAULT}</b> 题、每日 <b>${GOAL_DEFAULT}</b> 题。</p>
-    <div class="row" style="align-items:flex-end;gap:14px;flex-wrap:wrap">
-      <label class="fld">每次做题数<input id="st-size" type="number" min="1" max="200" value="${loadSessionSize()}" style="width:110px"></label>
-      <label class="fld">每日目标<input id="st-goal" type="number" min="1" max="500" style="width:110px"></label>
-      <button class="btn" id="st-num-save">保存</button>
-      <span class="sub" id="st-goal-cur" style="margin:0"></span>
+  <form class="workspace-panel settings-wide settings-panel" id="st-review-settings">
+    <h3>复习计划设置</h3>
+    <p class="sub">先练新题不会占用复习额度；每天到期复习会按这个目标安排，未做的题留到后续日期。目标是进度参考，<b>达到后仍可继续复习</b>。0 表示暂停自动抽取。四档天数是新题首次评分及“忘记”后重新学习的间隔；之后每次复习会结合这题的历史表现逐步调整，按钮会显示本题预计的下次间隔。</p>
+    <div class="settings-goal-fields">
+      <label class="fld">每日复习目标<input name="daily_limit" type="number" min="0" max="500" value="${reviewCfg.daily_limit}" required></label>
+      ${[['again','忘记'],['hard','困难'],['good','一般'],['easy','熟悉']].map(([key,label]) => `<label class="fld">${label}后几天再复习<input name="${key}" type="number" min="1" max="365" value="${reviewCfg.intervals[key]}" required></label>`).join('')}
+      <button class="btn" type="submit">保存复习设置</button>
     </div>
-  </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">答题区宽度</h2>
+    <p class="sub" style="margin:10px 0 0">当前默认：每日 40 题；忘记 1 天、困难 1 天、一般 3 天、熟悉 5 天。之后系统会按每题过往表现自动拉长或缩短间隔。</p>
+    <p class="sub" id="st-review-settings-tip" role="status" style="margin:6px 0 0"></p>
+  </form>
+  <div class="workspace-panel settings-panel">
+    <h3>答题区宽度</h3>
     <p class="sub" style="margin:0 0 10px">PC 端做题时内容列的宽度。屏幕较小或竖屏时会自动收窄，手机端不受影响。</p>
     <div class="seg" id="st-readw" role="radiogroup" aria-label="答题区宽度">
       ${READW_ORDER.map(w => `<button type="button" class="seg-btn ${getReadW() === w ? 'on' : ''}" data-w="${w}" role="radio" aria-checked="${getReadW() === w}">${READW_LABEL[w]}</button>`).join('')}
     </div>
   </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">🖱 PC 右键快捷画笔</h2>
+  <div class="workspace-panel settings-panel" id="st-rmouse-panel">
+    <h3>右键快捷画笔</h3>
     <p class="sub" style="margin:0 0 12px">做题时不用再去点工具条：<b>右键单击</b>切到画笔，再单击一次切回鼠标；<b>右键双击</b>切到橡皮；<b>滚轮</b>调整当前工具的大小（按住 Ctrl / ⌘ 滚轮才是缩放画布）。该手势仅在鼠标设备上生效，手机端不受影响。</p>
     <div class="row" style="align-items:center;gap:12px">
       <button class="btn" id="st-rmouse">—</button>
       <span class="sub" id="st-rmouse-tip" style="margin:0"></span>
     </div>
   </div>
-  <div class="card" style="max-width:760px;margin-top:16px">
-    <h2 style="margin-top:0">💾 备份与恢复</h2>
-    <p class="sub" style="margin:0">学习数据本身就存在账号里，换设备登录即可看到。这里只提供两种额外备份，各管一件事。</p>
-    <h3 style="margin:18px 0 6px">云端快照 · 跟随账号</h3>
+  </div>
+  </section>
+  <section class="settings-section" id="prefs-backup" aria-label="数据与备份">
+    ${sectionHead('backup', '保存学习数据，或导出错题与笔记。')}
+    <div class="settings-grid">
+  <div class="workspace-panel settings-panel">
+    <h3>云端快照</h3>
     <p class="sub" style="margin:0 0 10px">服务器每天 0 点自动为你的账号保存一份，账号下始终只保留最新这一份；也可以随时手动保存（覆盖上一份）。只有本账号能看到、下载和恢复。</p>
     <div class="row" style="gap:12px;align-items:center">
       <button class="btn ok" id="user-backup-now">立即保存到云端</button>
       <span class="sub" id="user-backup-tip" style="margin:0"></span>
     </div>
     <div id="user-backup-list" style="margin-top:12px"></div>
-    <hr style="margin:20px 0;border:0;border-top:1px solid var(--line)">
-    <h3 style="margin:0 0 6px">本地文件 · 存到你自己的电脑</h3>
+  </div>
+  <div class="workspace-panel settings-panel">
+    <h3>本地备份</h3>
     <p class="sub" style="margin:0 0 10px">导出成 JSON 文件保存。服务端数据万一出问题，或想搬到别的部署上，都靠这份文件找回。</p>
     <div class="row">
       <button class="btn ghost" id="st-bk-exp">导出到本机（.json）</button>
@@ -5234,9 +5949,21 @@ async function viewSettings() {
     </div>
     <p class="sub" id="st-bk-tip" style="margin:10px 0 0">恢复是「合并」：同一题以较新的记录为准，不会用旧备份盖掉更新的进度。</p>
   </div>
+  <div class="workspace-panel settings-wide settings-panel">
+    <h3>数据导出</h3>
+    <p class="sub">将当前账号的错题与笔记导出为 Markdown。</p>
+    <div class="row">
+      <button class="btn ghost" id="st-exp-wb">导出错题本 (.md)</button>
+      <button class="btn ghost" id="st-exp-note">导出笔记 (.md)</button>
+    </div>
+  </div>
+  </div></section>
   ${(ME && ME.role === 'admin') ? `
-  <div class="card" style="max-width:900px;margin-top:16px">
-    <h2 style="margin-top:0">管理员：账号管理</h2>
+  <section class="settings-section" id="prefs-admin" aria-label="管理">
+  ${sectionHead('admin', '管理账号、发布公告及维护题库。')}
+  <div class="settings-grid">
+  <div class="workspace-panel settings-wide settings-panel">
+    <h3>账号管理</h3>
     <p class="sub">可修改名称、用户名和密码。密码留空表示不修改；删除账号会同时删除该账号学习数据。管理员账号只有一个（就是当前登录账号），系统不会自动新建管理员。</p>
     <div id="admin-users">加载中…</div>
   </div>
@@ -5272,40 +5999,25 @@ async function viewSettings() {
       <span class="sub" id="admin-paper-tip" style="margin:0"></span>
     </div>
     <div id="admin-paper-result" style="margin-top:10px"></div>
-  </div>` : ''}
+  </div></div></section>` : ''}
   <div id="announcement-root"></div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">📤 数据导出</h2>
-    <p class="sub" style="margin:0 0 12px">将错题本 / 笔记导出为 Markdown 文件，可粘贴到 Obsidian、Notion 等笔记软件。导出内容仅含当前账号数据。</p>
-    <div class="row">
-      <button class="btn" id="st-exp-wb">📕 导出错题本 (.md)</button>
-      <button class="btn" id="st-exp-note">📝 导出笔记 (.md)</button>
-    </div>
-  </div>
-    <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">🤝 陪伴者</h2>
-    <p class="sub" style="margin:0 0 12px">陪伴者已经是普通账号的一个功能（不再需要单独开账号）：把你的<b>用户名 + 链接码</b>给对方，或填对方的用户名 + 链接码，就能互相查看学习情况、互相推题。<b>查看始终只读，不能修改对方任何记录，也不能替对方答题</b>。</p>
-    <div id="st-teacher-list" class="sub">加载中…</div>
-    <div class="row" style="margin-top:12px">
-      <a class="btn ok" href="#/coach">前往「陪伴者」设置链接码 / 添加</a>
-    </div>
-  </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">👤 账号与同步</h2>
+  <section class="settings-section" id="prefs-account" aria-label="账号与同步">
+  ${sectionHead('account', '管理登录、跨设备偏好与陪伴关系。')}
+  <div class="settings-grid">
+  <div class="workspace-panel settings-wide settings-panel">
+    <h3>当前账号</h3>
     <div class="row" style="justify-content:space-between;gap:16px;flex-wrap:wrap">
       <div>当前账号：<b id="st-user">—</b>${(ME && ME.username) ? '（用户名 ' + esc(ME.username) + '）' : ''}<br><span class="sub" style="margin:4px 0 0">${(ME && ME.anon) ? '游客模式：这是仅本设备独有的临时身份，和其它设备互不相通。要用手机和电脑同步进度，请点「升级为正式账号」设一个用户名密码，然后在另一台设备用「登录」输入同一个账号。' : '各账号的学习进度、收藏与笔记相互隔离；多台设备用同一个用户名 + 密码登录，看到的就是同一份进度（可同时在线，互不顶替）。'}</span></div>
       <div class="row">
         <button class="btn ghost" id="st-switch">切换账号</button>
         <button class="btn" id="st-pw">修改密码</button>
         <button class="btn" id="st-out">退出账号</button>
-        <button class="btn danger" id="st-clear">🧹 清空做题信息</button>
-        <button class="btn danger" id="st-del">删除当前账号</button>
         <button class="btn ok" id="st-upgrade">升级为正式账号</button>
       </div>
     </div>
-    ${(ME && ME.anon) ? '<p class="sub" style="margin:10px 0 0">游客模式无需登录即可使用；如需跨设备同步或在其它浏览器继续学习，可「升级为正式账号」设定用户名与密码。</p>' : ''}
-    <hr style="margin:16px 0;border:0;border-top:1px solid var(--line)">
-    <h3 style="margin:0 0 6px">偏好同步</h3>
+  </div>
+  <div class="workspace-panel settings-panel">
+    <h3>偏好同步</h3>
     <p class="sub" style="margin:0 0 12px">主题、字号、答题模式、限时、每次做题数、答题区宽度、右键手势和已做题目缓存会随正式账号同步；学习进度、错题、收藏、笔记和统计本身已保存在账号中。</p>
     <div class="row" style="justify-content:space-between;gap:16px;flex-wrap:wrap">
       <div>同步到账号：<b id="st-prefs-user">…</b><br><span class="sub" id="st-prefs-status" style="margin:4px 0 0">检查中…</span></div>
@@ -5315,60 +6027,101 @@ async function viewSettings() {
       </div>
     </div>
   </div>
-  <div class="card" style="max-width:640px;margin-top:16px">
-    <h2 style="margin-top:0">关于</h2>
-    <p class="sub" style="margin:0">题库与学习数据均保存在服务端数据库，登录后使用。共 ${BOOT.total.toLocaleString()} 题。
-    重新导入题库不影响已积累的复习进度、笔记与收藏。</p>
-  </div>`;
-  document.getElementById('st-theme-name').textContent = themeName(getTheme());
-  document.getElementById('st-theme').onclick = () => { toggleTheme(); document.getElementById('st-theme-name').textContent = themeName(getTheme()); };
-  const fs = getFont();
-  document.querySelectorAll('#st-fonts .qtool').forEach(b => {
-    if (+b.dataset.px === fs) b.classList.add('on');
-    b.onclick = () => { setFont(+b.dataset.px); document.querySelectorAll('#st-fonts .qtool').forEach(x => x.classList.remove('on')); b.classList.add('on'); };
+  <div class="workspace-panel settings-panel">
+    <h3>陪伴圈</h3>
+    <p class="sub">通过用户名和链接码添加陪伴者，可互相推题、只读查看学习进度。</p>
+    <div id="st-teacher-list" class="sub">加载中…</div>
+    <a class="btn ghost" href="#/coach">管理陪伴关系 ${uiIcon('arrow')}</a>
+  </div>
+  <div class="workspace-panel settings-wide settings-danger">
+    <h3>数据清理</h3>
+    <p class="sub">清空会删除当前账号的做题记录。删除账号前可先导出备份。</p>
+    <div class="row">
+      <button class="btn danger" id="st-clear">清空做题信息</button>
+      ${ME && !ME.anon && ME.role !== 'admin' ? '<button class="btn danger" id="st-del">删除当前账号</button>' : ''}
+    </div>
+  </div>
+  </div></section>
+  <footer class="settings-footer"><span>考公脑库 · ${BOOT.total.toLocaleString()} 道试题</span><span>${APP_VER}</span></footer>
+  </div></div></div>`;
+  const categoryButtons = [...app.querySelectorAll('[data-setting-target]')];
+  const markCategory = id => categoryButtons.forEach(button => {
+    if (button.dataset.settingTarget === id) button.setAttribute('aria-current', 'location');
+    else button.removeAttribute('aria-current');
+  });
+  categoryButtons.forEach(button => {
+    button.onclick = () => {
+      const section = document.getElementById(button.dataset.settingTarget);
+      markCategory(section.id);
+      section.querySelector('h2').focus({ preventScroll: true });
+      section.scrollIntoView({ block: 'start' });
+    };
+  });
+  if (new URLSearchParams(routeHash.split('?')[1] || '').get('section') === 'daily-goal') {
+    const dailyGoal = app.querySelector('#st-goal');
+    markCategory('prefs-study');
+    dailyGoal.focus({ preventScroll: true });
+    dailyGoal.closest('form').scrollIntoView({ block: 'start' });
+  }
+  document.getElementById('st-theme').addEventListener('change', event => {
+    if (event.target.name === 'settings-theme') setTheme(event.target.value);
+  });
+  const palettePicker = document.getElementById('st-palette');
+  palettePicker.addEventListener('click', event => {
+    const tab = event.target.closest('[data-palette-family]');
+    if (!tab) return;
+    const family = tab.dataset.paletteFamily;
+    palettePicker.querySelectorAll('[data-palette-family]').forEach(button => {
+      const selected = button === tab;
+      button.classList.toggle('is-active', selected);
+      button.setAttribute('aria-selected', String(selected));
+    });
+    palettePicker.querySelectorAll('[data-palette-panel]').forEach(panel => {
+      panel.hidden = panel.dataset.palettePanel !== family;
+    });
+  });
+  palettePicker.addEventListener('change', event => {
+    if (event.target.name === 'interface-palette') setPalette(event.target.value);
+  });
+  document.getElementById('st-fonts').addEventListener('change', event => {
+    if (event.target.name === 'settings-font') setFont(Number(event.target.value));
   });
   const fbtn = document.getElementById('st-focus');
-  const syncFocus = () => { fbtn.textContent = isFocus() ? '已开启 · 关闭' : '已关闭 · 开启'; fbtn.className = 'btn ' + (isFocus() ? 'ok' : 'ghost'); };
-  syncFocus(); fbtn.onclick = () => { setFocus(!isFocus()); syncFocus(); };
+  fbtn.setAttribute('aria-checked', String(isFocus()));
+  fbtn.onclick = () => setFocus(!isFocus());
   const nfb = document.getElementById('st-navfit');
-  const syncNavFit = () => {
-    const on = isNavFit();
-    nfb.textContent = on ? '已收起 · 展开' : '已展开 · 收起';
-    nfb.className = 'btn ' + (on ? 'ok' : 'ghost');
-  };
-  syncNavFit(); nfb.onclick = () => { setNavFit(!isNavFit()); syncNavFit(); };
-  renderNavOrderEditor();
-  const noBox = document.getElementById('st-navorder');
-  if (noBox) noBox.onclick = (ev) => {
-    const btn = ev.target.closest('.no-up, .no-dn'); if (!btn) return;
-    const row = btn.closest('.no-row'); if (!row) return;
-    const order = getNavOrder();
-    const i = order.indexOf(row.dataset.href); if (i < 0) return;
-    const up = btn.classList.contains('no-up');
-    if (up ? i === 0 : i === order.length - 1) return;
-    const j = up ? i - 1 : i + 1;
-    const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
-    setNavOrder(order);
-    renderNavOrderEditor();
-    const back = document.querySelector('#st-navorder .no-row[data-href="' + row.dataset.href + '"] ' + (up ? '.no-up' : '.no-dn'));
-    if (back) back.focus();
-    const tip = document.getElementById('st-navorder-tip');
-    if (tip) tip.textContent = '已保存 · 现在排第 ' + (j + 1) + ' 位';
-  };
-  const noReset = document.getElementById('st-navorder-reset');
-  if (noReset) noReset.onclick = () => {
-    setNavOrder(NAV_ITEMS.map(x => x.href));
-    renderNavOrderEditor();
-    const tip = document.getElementById('st-navorder-tip');
-    if (tip) tip.textContent = '已恢复默认顺序';
-  };
+  nfb.setAttribute('aria-checked', String(isNavFit()));
+  nfb.onclick = () => setNavFit(!isNavFit());
   if (ME && ME.role === 'admin') initAdminSettings();
   initUserBackupSettings();
   try { renderTeacherBox(); } catch (e) { }   // 陪伴者督导：读我已绑定的陪伴者
+  const goalInput = document.getElementById('st-goal');
+  const goalNote = document.getElementById('st-goal-cur');
+  const goalForm = document.getElementById('st-num-form');
+  const goalSave = document.getElementById('st-num-save');
   API('/api/streak').then(s => {
-    document.getElementById('st-goal').value = s.goal;
-    document.getElementById('st-goal-cur').textContent = '今日 ' + s.today + '/' + s.goal;
-  });
+    if (!goalInput.isConnected) return;
+    if (!goalInput.value) goalInput.value = s.goal;
+    goalNote.textContent = `今日已完成 ${s.today} / ${s.goal} 题`;
+  }).catch(() => {
+    goalNote.textContent = '暂时无法读取每日目标，可手动输入。';
+  }).finally(() => { goalSave.disabled = false; });
+  const reviewSettingsForm = document.getElementById('st-review-settings');
+  if (reviewSettingsForm) reviewSettingsForm.onsubmit = async event => {
+    event.preventDefault();
+    const form = event.currentTarget, tip = document.getElementById('st-review-settings-tip');
+    const daily_limit = Number(form.elements.daily_limit.value);
+    const intervals = Object.fromEntries(['again','hard','good','easy'].map(key => [key, Number(form.elements[key].value)]));
+    if (!Number.isInteger(daily_limit) || daily_limit < 0 || daily_limit > 500 || Object.values(intervals).some(x => !Number.isInteger(x) || x < 1 || x > 365)) {
+      tip.textContent = '请检查题量（0–500）和间隔（1–365 天）。'; return;
+    }
+    const save = form.querySelector('button[type=submit]'); save.disabled = true; tip.textContent = '正在保存…';
+    try {
+      const result = await POST('/api/review/settings', { daily_limit, intervals });
+      REVIEW_PREFS = result.review_settings; tip.textContent = '复习计划设置已保存。';
+    } catch (error) { tip.textContent = '保存失败：' + (error.message || error); }
+    finally { save.disabled = false; }
+  };
   document.querySelectorAll('#st-amode .seg-btn').forEach(b => b.onclick = () => {
     setAnswerMode(b.dataset.m);
     document.querySelectorAll('#st-amode .seg-btn').forEach(x => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', String(on)); });
@@ -5380,14 +6133,22 @@ async function viewSettings() {
     document.querySelectorAll('#st-pace .seg-btn').forEach(x => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', String(on)); });
     document.getElementById('st-pace-tip').textContent = PACE_TIP[v];
   });
-  document.getElementById('st-num-save').onclick = async () => {
-    const sz = saveSessionSize(document.getElementById('st-size').value);
-    document.getElementById('st-size').value = sz;
-    const goalEl = document.getElementById('st-goal');
-    const v = Math.max(1, Math.min(500, +goalEl.value || GOAL_DEFAULT));
-    await POST('/api/goal', { value: v });
-    const s = await API('/api/streak'); document.getElementById('st-goal-cur').textContent = '今日 ' + s.today + '/' + s.goal;
-    alert(`已保存：每次 ${sz} 题 · 每日目标 ${v} 题`);
+  goalForm.onsubmit = async event => {
+    event.preventDefault();
+    if (goalSave.disabled) return;
+    const size = Number(goalForm.querySelector('#st-size').value);
+    const goal = Number(goalInput.value);
+    goalSave.disabled = true;
+    goalNote.textContent = '正在保存…';
+    try {
+      await POST('/api/goal', { value: goal });
+      saveSessionSize(size);
+      goalNote.textContent = `已保存 · 每组 ${size} 题 · 每日目标 ${goal} 题`;
+    } catch (e) {
+      goalNote.textContent = `保存失败，请重试。${e.message || ''}`;
+    } finally {
+      goalSave.disabled = false;
+    }
   };
   document.querySelectorAll('#st-readw .seg-btn').forEach(b => b.onclick = () => {
     setReadW(b.dataset.w);
@@ -5447,7 +6208,7 @@ async function viewSettings() {
   const anon = !!(ME && ME.anon);
   if (document.getElementById('st-switch')) document.getElementById('st-switch').onclick = logoutUser;   // 切换账号 = 退出后用另一账号登录
   const pwBtn = document.getElementById('st-pw'); if (pwBtn) pwBtn.style.display = anon ? 'none' : '';
-  const delBtn = document.getElementById('st-del'); if (delBtn) delBtn.style.display = anon ? 'none' : '';
+  const delBtn = document.getElementById('st-del');
   const upBtn = document.getElementById('st-upgrade'); if (upBtn) upBtn.style.display = anon ? '' : 'none';
   if (pwBtn) pwBtn.onclick = changePassword;
   document.getElementById('st-out').onclick = logoutUser;
@@ -5515,7 +6276,60 @@ function upgradeAccount() {
 
 /* ---------- 主题 / 字号 / 专注 ---------- */
 const THEME_ORDER = ['dark', 'light', 'auto'];
-function getTheme() { try { return localStorage.getItem('kg_theme') || 'dark'; } catch (e) { return 'dark'; } }
+/* 8 个色系 × 9 档浓度 = 72 种配色。同一色系只改彩度（淡→浓），色相保持一致；
+   pine（松墨绿）是默认配色，放在绿色系第三档位置，其余档位围绕它由淡到浓。
+   增删条目时同步改 style.css 的 `--palette-hue/--palette-chroma` 规则。 */
+const PALETTE_FAMILIES = [
+  ['红', [['red-1', '藕粉'], ['red-2', '海棠'], ['red-3', '胭脂'],
+          ['red-4', '朱砂'], ['red-5', '赤丹'], ['red-6', '绛红'],
+          ['red-7', '丹霞'], ['red-8', '枫红'], ['red-9', '深绯']]],
+  ['橙', [['orange-1', '杏白'], ['orange-2', '蜜橘'], ['orange-3', '琥珀'],
+          ['orange-4', '橙金'], ['orange-5', '赤橙'], ['orange-6', '赭石'],
+          ['orange-7', '柿橙'], ['orange-8', '陶橘'], ['orange-9', '焦糖']]],
+  ['黄', [['yellow-1', '米白'], ['yellow-2', '鹅黄'], ['yellow-3', '秋葵'],
+          ['yellow-4', '银杏'], ['yellow-5', '姜黄'], ['yellow-6', '芥末'],
+          ['yellow-7', '麦穗'], ['yellow-8', '金盏'], ['yellow-9', '琥珀黄']]],
+  ['绿', [['green-1', '苔痕'], ['green-2', '豆青'], ['pine', '松墨绿'],
+          ['green-3', '竹青'], ['green-4', '苍翠'], ['green-5', '墨绿'],
+          ['green-6', '翠竹'], ['green-7', '森林'], ['green-8', '深松']]],
+  ['青', [['cyan-1', '月白'], ['cyan-2', '天青'], ['cyan-3', '湖青'],
+          ['cyan-4', '孔雀'], ['cyan-5', '黛青'], ['cyan-6', '深青'],
+          ['cyan-7', '碧波'], ['cyan-8', '青黛'], ['cyan-9', '深海青']]],
+  ['蓝', [['blue-1', '雾蓝'], ['blue-2', '浅蓝'], ['blue-3', '海蓝'],
+          ['blue-4', '靛蓝'], ['blue-5', '藏蓝'], ['blue-6', '夜蓝'],
+          ['blue-7', '天际'], ['blue-8', '远山'], ['blue-9', '深夜蓝']]],
+  ['紫', [['purple-1', '藕荷'], ['purple-2', '丁香'], ['purple-3', '藤紫'],
+          ['purple-4', '紫檀'], ['purple-5', '玄紫'], ['purple-6', '墨紫'],
+          ['purple-7', '烟紫'], ['purple-8', '葡萄'], ['purple-9', '幽紫']]],
+  ['灰', [['gray-1', '银灰'], ['gray-2', '浅灰'], ['gray-3', '石板'],
+          ['gray-4', '石墨'], ['gray-5', '炭灰'], ['gray-6', '墨黑'],
+          ['gray-7', '雾灰'], ['gray-8', '铁灰'], ['gray-9', '深岩']]],
+];
+const COLOR_PALETTES = PALETTE_FAMILIES.flatMap(([, items]) => items);
+const PALETTE_IDS = new Set(COLOR_PALETTES.map(([id]) => id));
+/* 旧版 12 色迁移到新色系，避免升级后配色被重置 */
+const PALETTE_LEGACY = {
+  pine: 'pine', ocean: 'blue-4', iris: 'purple-3', rose: 'red-3', amber: 'orange-3',
+  slate: 'gray-4', glacier: 'cyan-3', indigo: 'blue-6', terracotta: 'red-5',
+  olive: 'green-4', oat: 'yellow-1', mulberry: 'purple-2',
+};
+function getPalette() {
+  let id = document.documentElement.dataset.palette || '';
+  if (!PALETTE_IDS.has(id)) id = PALETTE_LEGACY[id] || 'pine';
+  return PALETTE_IDS.has(id) ? id : 'pine';
+}
+function setPalette(id) {
+  id = PALETTE_LEGACY[id] || id;
+  if (!PALETTE_IDS.has(id)) return;
+  document.documentElement.dataset.palette = id;
+  try { localStorage.setItem('kg_palette', id); } catch (e) { }
+}
+function getTheme() {
+  try {
+    const theme = localStorage.getItem('kg_theme');
+    return THEME_ORDER.includes(theme) ? theme : 'dark';
+  } catch (e) { return 'dark'; }
+}
 function themeName(t) { return { dark: '暗色', light: '亮色', auto: '跟随系统' }[t] || t; }
 function resolveReal(t) {
   if (t === 'auto') return (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
@@ -5524,18 +6338,32 @@ function resolveReal(t) {
 function applyTheme(t) {
   const real = resolveReal(t);
   document.documentElement.setAttribute('data-theme', real);
+  const selected = document.querySelector(`#st-theme input[value="${t}"]`);
+  if (selected) selected.checked = true;
   const b = document.getElementById('theme-toggle');
-  if (b) { b.textContent = real === 'light' ? '🌙' : (t === 'auto' ? '🌓' : '☀️'); b.title = '主题：' + themeName(t) + '（点击切换）'; }
+  if (b) {
+    b.innerHTML = uiIcon(real === 'light' ? 'moon' : 'sun');
+    b.title = '主题：' + themeName(t) + '（点击切换）';
+    b.setAttribute('aria-label', b.title);
+  }
 }
-function toggleTheme() {
-  const cur = getTheme();
-  const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
-  try { localStorage.setItem('kg_theme', next); } catch (e) { }
-  applyTheme(next);
+function setTheme(theme) {
+  if (!THEME_ORDER.includes(theme)) return;
+  try { localStorage.setItem('kg_theme', theme); } catch (e) { }
+  applyTheme(theme);
   cloudSchedule();
 }
+function toggleTheme() {
+  const index = THEME_ORDER.indexOf(getTheme());
+  setTheme(THEME_ORDER[(index + 1) % THEME_ORDER.length]);
+}
 function getFont() { try { return +(localStorage.getItem('kg_fontscale')) || 15; } catch (e) { return 15; } }
-function setFont(px) { try { localStorage.setItem('kg_fontscale', px); } catch (e) { } document.documentElement.style.fontSize = px + 'px'; cloudSchedule(); }
+function setFont(px) {
+  try { localStorage.setItem('kg_fontscale', px); } catch (e) { }
+  document.documentElement.style.fontSize = px + 'px';
+  document.querySelectorAll('#st-fonts input').forEach(input => { input.checked = Number(input.value) === px; });
+  cloudSchedule();
+}
 function isFocus() { return document.documentElement.getAttribute('data-focus') === '1'; }
 /* 左侧功能栏收起/展开（桌面端）：状态存 localStorage，并随偏好同步到账号 */
 function isNavFit() { return document.documentElement.getAttribute('data-navfit') === '1'; }
@@ -5543,12 +6371,14 @@ function setNavFit(on) {
   if (on) document.documentElement.setAttribute('data-navfit', '1');
   else document.documentElement.removeAttribute('data-navfit');
   try { localStorage.setItem('kg_navfit', on ? '1' : '0'); } catch (e) { }
+  document.getElementById('st-navfit')?.setAttribute('aria-checked', String(on));
   cloudSchedule();
 }
 function toggleNavFit() { if (window.innerWidth <= 820) return; setNavFit(!isNavFit()); }   // 窄屏侧栏本就是顶部横条，不收
 function setFocus(on) {
   if (on) document.documentElement.setAttribute('data-focus', '1'); else document.documentElement.removeAttribute('data-focus');
   try { localStorage.setItem('kg_focus', on ? '1' : '0'); } catch (e) { }
+  document.getElementById('st-focus')?.setAttribute('aria-checked', String(on));
   cloudSchedule();
 }
 
@@ -5556,42 +6386,677 @@ function setFocus(on) {
    陪伴者已融合为普通账号的功能：任何账号都能在「陪伴者」模块里互加（用户名 + 链接码）。
    role=teacher 仅作旧数据兼容，不再限制任何路由或写操作。 */
 
-/* 侧栏功能项：顺序可自定义（设置 → 左侧功能栏排序）。
-   顺序存 localStorage（本机立即可用），同时进偏好同步，换设备/手机端保持一致。
-   新增功能项只要加进这张表，老账号没存过的会自动补在末尾。 */
-const NAV_ITEMS = [
-  { href: '#/', label: '总览面板' },
-  { href: '#/study', label: '开始练习' },
-  { href: '#/review', label: '复习到期' },
-  { href: '#/wrongbook', label: '错题本' },
-  { href: '#/favorites', label: '我的收藏' },
-  { href: '#/exam', label: '模拟考试' },
-  { href: '#/browse', label: '真题浏览' },
-  { href: '#/kadian', label: '考点导航' },
-  { href: '#/materials', label: '材料组题' },
-  { href: '#/doubts', label: '疑点复核' },
-  { href: '#/coach', label: '陪伴者', dot: 'nav-push-dot' },
-  { href: '#/stats', label: '数据统计' },
-  { href: '#/settings', label: '设置' },
+const ROUTE_GROUP_RULES = [
+  [/^#\/(?:learn|study|review|exam|materials|stats|today)(?:$|[/?])/, '#/learn'],
+  [/^#\/(?:bank|browse|kadian|doubts|wrongbook|favorites|detail)(?:$|[/?])/, '#/bank'],
+  [/^#\/coach(?:$|[/?])/, '#/coach'],
+  [/^#\/settings(?:$|[/?])/, '#/settings'],
 ];
-const NAV_ORDER_KEY = 'kg_navorder';
-
-function navItemByHref(h) { return NAV_ITEMS.filter(x => x.href === h)[0] || null; }
-function getNavOrder() {
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(NAV_ORDER_KEY) || 'null'); } catch (e) { }
-  const all = NAV_ITEMS.map(x => x.href), out = [];
-  if (Array.isArray(saved)) saved.forEach(h => { if (all.indexOf(h) >= 0 && out.indexOf(h) < 0) out.push(h); });
-  all.forEach(h => { if (out.indexOf(h) < 0) out.push(h); });     // 新功能补在末尾
-  return out;
+function navHrefFor(hash) {
+  if (VIEWAS && (hash.startsWith('#/coach') || hash === '#/stats')) return '#/';
+  return ROUTE_GROUP_RULES.find(([pattern]) => pattern.test(hash))?.[1] || '#/';
 }
-function setNavOrder(list, silent) {
-  const all = NAV_ITEMS.map(x => x.href), out = [];
-  (Array.isArray(list) ? list : []).forEach(h => { if (all.indexOf(h) >= 0 && out.indexOf(h) < 0) out.push(h); });
-  all.forEach(h => { if (out.indexOf(h) < 0) out.push(h); });
-  try { localStorage.setItem(NAV_ORDER_KEY, JSON.stringify(out)); } catch (e) { }
-  if (!silent) { renderNav(); cloudSchedule(); }
-  return out;
+const UI_ICON_PATHS = {
+  home: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.2"/>',
+  study: '<path d="m4 20 1.3-5 10-10a2.6 2.6 0 0 1 3.7 3.7l-10 10L4 20Zm9.5-13.2 3.7 3.7"/>',
+  review: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  exam: '<rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M8.5 8h7m-7 4h7m-7 4h4"/>',
+  materials: '<path d="m3 8 9-4.5L21 8l-9 4.5L3 8Zm0 4.3 9 4.5 9-4.5M3 16.6l9 4.5 9-4.5"/>',
+  bank: '<path d="M12 6.8C9 4.5 6.2 4 3 4.5v13c3.2-.5 6.2 0 9 2.3 2.8-2.3 5.8-2.8 9-2.3v-13c-3.2-.5-6 0-9 2.3v13"/>',
+  lock: '<rect x="4.5" y="10" width="15" height="10.5" rx="2"/><path d="M8 10V7.4a4 4 0 0 1 8 0V10"/>',
+  unlock: '<rect x="4.5" y="10" width="15" height="10.5" rx="2"/><path d="M8 10V7.4a4 4 0 0 1 7.7-1.4"/>',
+  browse: '<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>',
+  kadian: '<circle cx="12" cy="12" r="8.5"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5L16 8Z"/>',
+  doubts: '<circle cx="12" cy="12" r="8.5"/><path d="M9.5 9a2.6 2.6 0 1 1 3.7 2.3l-1.2 1V14m0 2.5h.01"/>',
+  wrongbook: '<path d="M5 19V5.5A2.5 2.5 0 0 1 7.5 3H19v18H7a2 2 0 0 1 0-4h12m-9-9 4 4m0-4-4 4"/>',
+  favorites: '<path d="m12 3.6 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6L3.3 10l6-.9z"/>',
+  coach: '<circle cx="9" cy="8" r="3"/><path d="M3.5 20v-1.5a5.5 5.5 0 0 1 11 0V20m1.6-14.7a3 3 0 0 1 0 5.4m1.1 3a5 5 0 0 1 3.3 4.8V20"/>',
+  stats: '<path d="M4 4v16h16M8 15v-3m4 3V7m4 8V9m4 6V5"/>',
+  settings: '<path d="M4 6h16M4 12h16M4 18h16M10 3.5v5m6 1v5m-8 1v5"/>',
+  arrow: '<path d="M4.5 12H19m-6-6 6 6-6 6"/>',
+  play: '<path d="m8 5 11 7-11 7V5Z"/>',
+  moon: '<path d="M20 15.5A8 8 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+};
+function uiIcon(name) {
+  return `<svg class="ui-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UI_ICON_PATHS[name] || ''}</svg>`;
+}
+function navIcon(href) { return uiIcon(href.slice(2) || 'home'); }
+
+const PRIMARY_NAV = [
+  ['#/', '总览', 'home'], ['#/learn', '学习', 'study'], ['#/bank', '题库', 'bank'],
+  ['#/coach', '陪伴圈', 'coach'], ['#/settings', '设置', 'settings'],
+];
+const BANK_HUB_GROUPS = [
+  ['查找试题', [
+    ['#/browse', '真题浏览', '按试卷、年份或关键词查题'],
+    ['#/kadian', '考点导航', '按知识点查找题目'],
+  ]],
+  ['个人题目', [
+    ['#/doubts', '疑点复核', '查看待核对的题目与解析'],
+    ['#/wrongbook', '错题本', '回看错题和作答记录'],
+    ['#/favorites', '我的收藏', '回看已收藏的题目'],
+  ]],
+  ['模拟考试习题', [
+    ['#/papers', '整卷真题', '按试卷拆分，整卷作答'],
+  ]],
+];
+function hubCount(value) {
+  return (Number(value) || 0).toLocaleString('zh-CN');
+}
+
+function hubPanel(id, title, action, body, extra = '') {
+  return `<section class="workspace-panel hub-panel ${extra}" aria-labelledby="${id}-title">
+    <div class="workspace-panel-head"><h2 id="${id}-title">${title}</h2>${action}</div>${body}
+  </section>`;
+}
+
+function hubLink(href, label) {
+  return `<a class="work-text-link" href="${href}">${label} ${uiIcon('arrow')}</a>`;
+}
+
+function hubLoad(panel, request, render, after) {
+  async function load() {
+    panel.setAttribute('aria-busy', 'true');
+    panel.innerHTML = '<p class="hub-data-message">加载中…</p>';
+    try {
+      const data = await request();
+      if (panel.isConnected) {
+        panel.innerHTML = render(data);
+        if (after) after(panel, data);
+      }
+    } catch (e) {
+      if (!panel.isConnected) return;
+      panel.innerHTML = '<p class="hub-data-message">暂时无法读取数据。 <button type="button" class="work-text-link">重试</button></p>';
+      panel.querySelector('button').onclick = load;
+    } finally {
+      if (panel.isConnected) panel.setAttribute('aria-busy', 'false');
+    }
+  }
+  load();
+}
+
+function learnHubHtml() {
+  const saved = loadSession();
+  const resume = saved ? `<button type="button" class="hub-resume">
+    <span class="work-icon">${uiIcon('play')}</span><span><strong>继续${esc(MODE_LABEL[saved.mode] || '练习')}</strong>
+    <small>第 ${saved.idx + 1} / ${saved.queue.length} 题</small></span>${uiIcon('arrow')}
+  </button>` : '';
+  return `<div class="hub-feature-grid">
+    ${hubPanel('hub-goal', '今日进度', hubLink('#/settings?section=daily-goal', '设置目标'), '<div id="hub-goal-data" class="hub-data" aria-live="polite"></div>', 'hub-goal-panel')}
+    ${hubPanel('hub-start', '开始学习', '', `${resume}<div class="hub-start-actions">
+      <a class="btn hub-start-new" href="#/study?mode=new">${uiIcon('study')}练习新题</a>
+      <a class="btn ghost hub-start-review" href="#/review">${uiIcon('review')}到期复习<span class="nav-due" hidden></span></a>
+      <a class="btn ghost" href="#/exam">${uiIcon('exam')}模拟考试</a>
+      <a class="btn ghost" href="#/materials">${uiIcon('materials')}材料练习</a>
+    </div>`, 'hub-start-panel')}
+  </div>
+  <section class="folio-stats" id="learning-stats" aria-label="按天查看首次正确率"><div class="folio-stats-body" aria-live="polite"></div></section>
+  ${hubPanel('hub-recent', '今日练习记录', hubLink('#/today?from=learn', '查看回溯'), '<div id="hub-recent-data" class="hub-data" aria-live="polite"></div>')}
+  ${hubPanel('hub-module-data', '模块正确率', '', '<div id="hub-module-data-body" class="hub-data" aria-live="polite"></div>')}`;
+}
+
+function learnModulesHtml({ stats, acc }) {
+  const learned = new Map((stats.by_module || []).map(x => [x.m, x.learned]));
+  const today = new Map(((acc && acc.today && acc.today.by_module) || []).map(x => [x.k, x]));
+  const history = new Map(((acc && acc.history && acc.history.by_module) || []).map(x => [x.k, x]));
+  return `<div class="hub-module-grid">${(BOOT.modules || []).map(({ module, n }) => {
+    const t = today.get(module);
+    const h = history.get(module);
+    const pct = t && t.n ? Math.round(t.acc) : null;
+    const hist = h && h.n ? Math.round(h.acc) + '%' : '—';
+    return `<a class="hub-module-card" href="#/study?mode=new&module=${encodeURIComponent(module)}" aria-label="练习${esc(module)}新题，今日正确率 ${pct == null ? '暂无' : pct + '%'}">
+      <span class="hub-module-name">${esc(module)}</span>
+      <strong>${pct == null ? '—' : pct + '<small>%</small>'}</strong>
+      <small>今日 ${t && t.n ? t.n + ' 题' : '未作答'} · 历史 ${hist}</small>
+      <small>已学 ${(learned.get(module) || 0).toLocaleString()} / ${(n || 0).toLocaleString()}</small>
+      <i aria-hidden="true"><b style="width:${pct == null ? 0 : pct}%"></b></i>
+    </a>`;
+  }).join('')}</div>`;
+}
+
+function learnGoalHtml({ stats, streak }) {
+  // 与总览一致：今日目标按新题计，复习量单独看复习目标
+  const done = Math.max(0, Number(stats.new_today ?? stats.studied_today) || 0);
+  const goal = streak?.goal || 0;
+  const due = stats.due_review || 0;
+  const percent = goal ? Math.min(100, done / goal * 100) : 0;
+  syncDueNav(due);
+  return `<div class="hub-goal-main">
+    <div class="hub-goal-ring" style="--hub-progress:${percent}%" aria-hidden="true"><span>${goal ? Math.floor(percent) + '%' : '—'}</span></div>
+    <div><p class="hub-figure"><strong>${hubCount(done)}</strong><span>${goal ? '/ ' + hubCount(goal) + ' 题' : '题'}</span></p>
+    <p class="hub-muted">${goal ? (done >= goal ? '已完成今日目标' : `距目标还差 ${hubCount(goal - done)} 题`) : '今日已完成'}</p></div>
+  </div>
+  <dl class="hub-goal-details">
+    <div><dt>今日学习时长</dt><dd>${durHtml(stats.today_ms)}</dd></div>
+    <div><dt>待复习</dt><dd>${hubCount(due)}<small> 题</small></dd></div>
+    ${streak ? `<div><dt>连续练习</dt><dd>${hubCount(streak.current)}<small> 天</small></dd></div>` : ''}
+  </dl>`;
+}
+
+function learnRecentHtml(data) {
+  const groups = (data.groups || []).slice(0, 3);
+  if (!groups.length) return `<div class="hub-blank">${uiIcon('study')}<p>今天还没有练习记录</p><a class="work-text-link" href="#/study?mode=new">开始第一组 ${uiIcon('arrow')}</a></div>`;
+  return `<ul class="hub-detail-list">${groups.map(group => {
+    const title = esc(group.title || RV_MODE[group.mode] || '练习');
+    const status = group.state === 'done' ? '已完成' : group.state === 'aborted' ? '已放弃' : '未完成';
+    const link = '#/today?' + buildQ({ date: data.date, gid: group.gid, from: 'learn' });
+    return `<li><a href="${esc(link)}"><span class="work-icon">${uiIcon(group.mode === 'exam' ? 'exam' : group.mode === 'review' ? 'review' : 'study')}</span>
+      <span><strong>${title}</strong><small>${hubCount(group.answered)} / ${hubCount(group.n)} 题 · ${status}</small></span>${uiIcon('arrow')}</a></li>`;
+  }).join('')}</ul>`;
+}
+
+const EXAM_TYPE_LABEL = { guokao: '国考', shengkao: '省考' };
+
+function paperVariant(name) {
+  const text = String(name || '');
+  if (/副省级/.test(text)) return '副省级';
+  if (/地市级|地市/.test(text)) return '地市级';
+  if (/行政执法/.test(text)) return '行政执法';
+  if (/联考/.test(text)) return '联考';
+  if (/省考|省级/.test(text)) return '省考';
+  return '';
+}
+
+/* 「全部题库」：只列年份，不在这里铺试卷——点某一年到试卷页按年筛选。
+   一年一行（19 套 · 1,440 题 · 3 套可整卷），要具体卷名去「模拟考试习题」。
+   2026-11-30：原「锁定试卷管理」面板并入这里——筛选按钮右侧就是锁定入口，
+   每套已锁定试卷在「整卷作答」左边显示锁图标，点一下解除/加锁。 */
+function bankYearHtml(data) {
+  const rows = data.rows || [];
+  const admin = !!(ME && ME.role === 'admin');
+  const filter = data.filter || 'all';
+  const lockedRows = rows.filter(p => p.locked);
+  const tools = `<div class="bank-paper-tools">
+    <div class="seg bank-paper-filter" role="group" aria-label="试卷完整度">
+      <button type="button" class="seg-btn ${filter === 'complete' ? 'on' : ''}" data-filter="complete">完整试卷</button>
+      <button type="button" class="seg-btn ${filter === 'incomplete' ? 'on' : ''}" data-filter="incomplete">不完整试卷</button>
+      <button type="button" class="seg-btn ${filter === 'all' ? 'on' : ''}" data-filter="all">全部试卷</button>
+    </div>
+    ${admin ? `<div class="paper-lock-tools">
+      <span class="paper-lock-count">已锁定 ${lockedRows.length} 套</span>
+      ${lockedRows.length ? '<button type="button" class="btn sm ghost" data-lock-all="0">全部解除</button>' : ''}
+    </div>` : ''}
+  </div>`;
+  if (!rows.length) return `${tools}<p class="hub-data-message">题库里还没有登记试卷。</p>`;
+  const byYear = new Map();
+  rows.forEach(p => {
+    const year = String(p.year || '').trim() || '更早';
+    if (!byYear.has(year)) byYear.set(year, []);
+    byYear.get(year).push(p);
+  });
+  const years = [...byYear.keys()].sort((a, b) => String(b).localeCompare(String(a)));
+  const opened = data.open || [];
+  return `${tools}<ul class="bank-year-list">${years.map(year => {
+    const list = byYear.get(year).filter(p => filter === 'all' || (filter === 'complete' ? p.complete : !p.complete));
+    if (!list.length) return '';
+    const total = list.reduce((n, p) => n + (Number(p.items) || Number(p.total) || 0), 0);
+    const ready = list.filter(p => p.complete).length;
+    return `<li><details class="bank-year-details" data-year="${esc(year)}"${opened.includes(year) ? ' open' : ''}><summary class="bank-year-row">
+      <span class="bank-year-title">${esc(year)}${year === '更早' ? '' : ' 年'}</span>
+      <small>${list.length} 套 · ${hubCount(total)} 题${ready ? ` · ${ready} 套完整` : ''}</small>
+      ${uiIcon('arrow')}
+    </summary><div class="bank-year-papers">${list.map(p => `<article class="bank-paper-row">
+      <span><strong>${esc(p.name)}</strong><small>${p.complete ? `完整试卷 · ${p.total} 题` : `不完整 · ${p.items || 0}/${p.total || 0} 题`} · ${p.minutes} 分钟${p.locked ? ' · 已锁定日常练习' : ''}</small></span>
+      <span class="bank-paper-actions">
+        ${admin ? `<button type="button" class="paper-lock-btn${p.locked ? ' is-locked' : ''}" data-paper-lock="${esc(p.id)}" data-locked="${p.locked ? 1 : 0}" aria-pressed="${p.locked ? 'true' : 'false'}" title="${p.locked ? '已锁定：这套卷的题不进日常新题，点此解除' : '锁定：这套卷的题不进日常新题（仍可整卷作答）'}">${uiIcon(p.locked ? 'lock' : 'unlock')}<span class="sr-only">${p.locked ? '解除锁定' : '锁定这套试卷'}</span></button>` : (p.locked ? `<span class="paper-lock-mark" title="已锁定日常练习">${uiIcon('lock')}</span>` : '')}
+        ${p.complete ? `<button type="button" class="btn sm ok" data-paper="${esc(p.id)}" data-type="${esc(p.exam_type)}">整卷作答</button>` : ''}
+      </span>
+    </article>`).join('')}</div></details></li>`;
+  }).filter(Boolean).join('')}</ul>`;
+}
+function bindPaperYearFilter(panel, data) {
+  const admin = !!(ME && ME.role === 'admin');
+  // 重绘前记住展开了哪些年份：加锁/解锁后列表不该整片收起
+  const openYears = () => [...panel.querySelectorAll('.bank-year-details[open]')].map(d => d.dataset.year).filter(Boolean);
+  const rerender = (extra = {}) => {
+    const next = { ...data, open: openYears(), ...extra };
+    panel.innerHTML = bankYearHtml(next);
+    bindPaperYearFilter(panel, next);
+  };
+  const refresh = async () => {
+    try {
+      const fresh = await API('/api/exam/papers');
+      rerender({ ...fresh, filter: data.filter || 'all' });
+    } catch (e) {
+      rerender();
+    }
+  };
+  panel.querySelectorAll('[data-filter]').forEach(btn => btn.onclick = () => rerender({ filter: btn.dataset.filter }));
+  panel.querySelectorAll('[data-paper]').forEach(btn => btn.onclick = () => {
+    const paper = (data.rows || []).find(row => String(row.id) === btn.dataset.paper);
+    if (paper) startSession({ mode: 'exam', examType: paper.exam_type, paper: paper.id, answerMode: 'deferred', title: paper.name });
+  });
+  if (!admin) return;
+  const lock = async (papers, locked, trigger) => {
+    if (!papers.length) { toast('没有可操作的试卷'); return; }
+    if (trigger) trigger.disabled = true;
+    try {
+      await POST('/api/admin/paper/lock', { papers, locked });
+      toast(locked ? `已锁定 ${papers.length} 套试卷：不再进入日常新题` : `已解除 ${papers.length} 套试卷锁定`);
+      await refresh();
+    } catch (e) {
+      if (trigger) trigger.disabled = false;
+      toast('操作失败：' + (e.message || e));
+    }
+  };
+  panel.querySelectorAll('[data-paper-lock]').forEach(btn => {
+    btn.onclick = () => lock([btn.dataset.paperLock], btn.dataset.locked !== '1', btn);
+  });
+  const all = panel.querySelector('[data-lock-all]');
+  if (all) all.onclick = () => lock((data.rows || []).filter(p => p.locked).map(p => String(p.id)), false, all);
+}
+
+/* 「个性化题库」：自己建的按题库作答；共享题集单独一组，可练不可删。 */
+function myBanksHtml(data) {
+  const all = data.banks || [];
+  const mine = all.filter(b => b.mine);
+  const shared = all.filter(b => !b.mine);
+  const row = b => `<li class="bank-row">
+      <a class="bank-row-main" href="#/browse?bank=${encodeURIComponent(b.id)}">
+        <span class="work-icon">${uiIcon('bank')}</span>
+        <span class="bank-row-text"><strong>${esc(b.name)}</strong>
+          <small>${hubCount(b.total)} 题${b.ignored ? ` · 已移出新题 ${hubCount(b.ignored)}` : ''}${b.off ? ' · 整库已关闭' : ''}</small>
+          ${b.intro ? `<small class="bank-row-intro">${esc(b.intro)}</small>` : ''}</span>
+      </a>
+      <span class="bank-row-actions">
+        <a class="btn sm" href="#/study?mode=new&bank=${encodeURIComponent(b.id)}">练本库</a>
+        <a class="btn sm ghost" href="#/bank/manage?id=${encodeURIComponent(b.id)}">管理</a>
+        ${b.mine ? `<button type="button" class="btn sm ghost danger" data-bank-drop="${esc(b.id)}" data-bank-name="${esc(b.name)}">删除</button>` : ''}
+      </span>
+    </li>`;
+  const empty = `<div class="bank-empty"><p>还没有自己的题库。点右上角「新建题库」，把一套试卷收进来就能按库练习。</p></div>`;
+  return `${mine.length ? `<div class="bank-group"><p class="bank-group-head">我的题库<small>${mine.length} 个</small></p>
+      <ul class="bank-list">${mine.map(row).join('')}</ul></div>` : empty}
+    ${shared.length ? `<div class="bank-group"><p class="bank-group-head">共享题集<small>${shared.length} 个</small></p>
+      <ul class="bank-list">${shared.map(row).join('')}</ul></div>` : ''}`;
+}
+
+function bankOverviewHtml(data) {
+  const banks = data.banks || [];
+  const mine = banks.filter(b => b.mine).length;
+  return `<dl class="hub-bank-totals">
+    <div><dt>总题量</dt><dd>${hubCount(data.total)}<small> 题</small></dd></div>
+    <div><dt>题集</dt><dd>${hubCount(banks.length)}<small> 个</small></dd></div>
+    <div><dt>已移出新题</dt><dd>${hubCount(data.ignored_total)}<small> 题</small></dd></div>
+  </dl>
+  <div class="bank-overview-actions">
+    <span class="hub-muted">${mine ? `其中 ${mine} 个是你的个性化题库` : '还没有个性化题库'}</span>
+    <a class="work-text-link" href="#/bank/manage?view=ignored">查看已忽略题目 ${uiIcon('arrow')}</a>
+  </div>`;
+}
+
+function paperBriefHtml(data) {
+  const rows = (data.rows || []).filter(x => x.complete).slice(0, 8);
+  if (!rows.length) return '<p class="hub-data-message">暂无完整试卷。</p>';
+  return `<ul class="bank-paper-brief">${rows.map(p => `<li>
+    <a href="#/papers"><span><strong>${esc(p.name)}</strong><small>${esc(p.year)} · ${p.total} 题 · ${p.minutes} 分钟</small></span>${uiIcon('arrow')}</a>
+  </li>`).join('')}</ul>
+  <p class="hub-muted" style="margin:8px 0 0">完整试卷共 ${(data.rows || []).filter(x => x.complete).length} 套，按年份分组查看。</p>`;
+}
+
+function bankHubHtml() {
+  const modules = BOOT.modules || [];
+  const max = Math.max(1, ...modules.map(({ n }) => Number(n) || 0));
+  const search = `<p class="hub-figure"><strong>${hubCount(BOOT.total)}</strong><span>道行测试题</span></p>
+    <form class="hub-search-form" role="search">
+      <input type="search" name="q" aria-label="题干关键词" placeholder="输入题干关键词" maxlength="120" required>
+      <button class="btn" type="submit">${uiIcon('browse')}搜索</button>
+    </form>`;
+  const distribution = modules.length ? `<ul class="hub-distribution">${modules.map(({ module, n }) => `
+    <li><a href="#/browse?module=${encodeURIComponent(module)}"><span>${esc(module)}</span>
+      <i aria-hidden="true"><b style="--hub-bar:${(Number(n) || 0) / max * 100}%"></b></i>
+      <strong>${hubCount(n)}</strong>${uiIcon('arrow')}</a></li>`).join('')}</ul>` : '<p class="hub-data-message">暂无模块数据</p>';
+  return `<div class="hub-feature-grid">
+    ${hubPanel('hub-search', '搜索题干', hubLink('#/browse', '高级筛选'), search, 'hub-search-panel')}
+    ${hubPanel('hub-bank-summary', '题库概况', '', '<div id="hub-bank-overview" class="hub-data" aria-live="polite">加载中…</div>')}
+  </div>
+  ${hubPanel('hub-all-banks', '全部题库', '',
+    '<p class="hub-muted bank-panel-note">按年份分组；可筛选完整、不完整或全部试卷。锁定的试卷不进入日常新题，仍可整卷作答。</p><div id="hub-year-data" class="hub-data" aria-live="polite">加载中…</div>')}
+  ${hubPanel('hub-my-banks', '个性化题库',
+    '<button type="button" class="btn sm" data-bank-new>新建题库</button>',
+    '<p class="hub-muted bank-panel-note">把一套试卷收进来，或粘贴题号清单自建；建好后可在「练习新题」里只练这个题库。</p><div id="hub-my-bank-data" class="hub-data" aria-live="polite">加载中…</div>')}
+  ${hubPanel('hub-distribution', '按模块找题', '', distribution)}`;
+}
+
+function viewSectionHub(group, { openStats = false } = {}) {
+  const isLearn = group === 'learn';
+  const bankGroups = isLearn ? '' : `<div class="workspace-hubs">
+    ${BANK_HUB_GROUPS.map(([title, groupEntries]) => {
+      const entries = VIEWAS ? groupEntries.filter(([href]) => VIEWAS_NAV_OK.includes(href)) : groupEntries;
+      if (!entries.length) return '';
+      return `<section class="folio-hub-group"><h2>${title}</h2>
+        <ul class="hub-grid">${entries.map(([href, label, description]) => `<li><a class="hub-entry" href="${href}">
+          <span class="work-icon">${navIcon(href)}</span><span><strong>${label}</strong>
+          <small>${description}</small></span>
+          ${uiIcon('arrow')}
+        </a></li>`).join('')}</ul>
+      </section>`;
+    }).join('')}
+  </div>`;
+  app.innerHTML = `<div class="work-hub folio workspace">
+    ${workspaceHead(isLearn ? '学习' : '题库', '')}
+    ${isLearn ? (VIEWAS ? '' : learnHubHtml()) : bankHubHtml()}
+    ${bankGroups}
+  </div>`;
+  syncDueNav(navDue);
+  if (isLearn && !VIEWAS) {
+    const stats = app.querySelector('#learning-stats');
+    const statsReady = viewAccuracy(stats.querySelector('.folio-stats-body'));
+    if (openStats) statsReady.then(() => { if (stats.isConnected) stats.scrollIntoView({ block: 'start' }); });
+  }
+  if (isLearn && !VIEWAS) {
+    const resume = app.querySelector('.hub-resume');
+    if (resume) resume.onclick = () => loadSession() ? resumeSession() : viewSectionHub('learn');
+    hubLoad(app.querySelector('#hub-goal-data'), async () => {
+      const [stats, streak] = await Promise.all([
+        stSettle().then(() => API('/api/stats')),
+        API('/api/streak').catch(() => null),
+      ]);
+      return { stats, streak };
+    }, learnGoalHtml);
+    hubLoad(app.querySelector('#hub-recent-data'), () => API('/api/practice/today'), learnRecentHtml);
+    hubLoad(app.querySelector('#hub-module-data-body'), async () => {
+      const [stats, acc] = await Promise.all([
+        stSettle().then(() => API('/api/stats')),
+        API('/api/accuracy/summary').catch(() => null),
+      ]);
+      return { stats, acc };
+    }, learnModulesHtml);
+  }
+  if (!isLearn) {
+    const form = app.querySelector('.hub-search-form');
+    form.onsubmit = event => {
+      event.preventDefault();
+      const query = form.elements.q.value.trim();
+      if (query) goBrowse({ q: query });
+      else form.elements.q.focus();
+    };
+    const banksRequest = () => API('/api/qbanks');
+    const bindMyBanks = (panel, data) => {
+      // 「新建题库」按钮在面板抬头里，不在 data 容器内，所以按页面范围绑定
+      app.querySelectorAll('[data-bank-new]').forEach(btn => { btn.onclick = () => openBankImport(btn); });
+      panel.querySelectorAll('[data-bank-drop]').forEach(btn => {
+        btn.onclick = async () => {
+          if (!confirm(`删除题库「${btn.dataset.bankName}」？里面的题目仍留在全部题库里，以后还能重新收进来。`)) return;
+          btn.disabled = true;
+          try {
+            await POST('/api/qbanks/delete', { id: btn.dataset.bankDrop });
+            BOOT = await API('/api/bootstrap').catch(() => BOOT);
+            viewSectionHub('bank');
+          } catch (e) {
+            btn.disabled = false;
+            alert(e.message || '删除失败');
+          }
+        };
+      });
+    };
+    hubLoad(app.querySelector('#hub-bank-overview'), banksRequest, bankOverviewHtml);
+    hubLoad(app.querySelector('#hub-year-data'), () => API('/api/exam/papers'), bankYearHtml, bindPaperYearFilter);
+    hubLoad(app.querySelector('#hub-my-bank-data'), banksRequest, myBanksHtml, bindMyBanks);
+  }
+}
+
+async function openBankImport(trigger) {
+  if (!ME || document.getElementById('bank-import-dialog')) return;
+  let papers = [];
+  try { papers = (await API('/api/exam/papers')).rows || []; } catch (e) { papers = []; }
+  if (!trigger.isConnected || document.getElementById('bank-import-dialog')) return;
+  const byYear = new Map();
+  papers.forEach(p => {
+    const year = String(p.year || '').trim() || '更早';
+    if (!byYear.has(year)) byYear.set(year, []);
+    byYear.get(year).push(p);
+  });
+  const options = [...byYear.entries()]
+    .sort((a, b) => String(b[0]).localeCompare(String(a[0])))
+    .map(([year, list]) => `<optgroup label="${esc(year)}">${list.map(p => {
+      const n = Number(p.items) || Number(p.total) || 0;
+      return `<option value="${esc(p.id)}">${esc(p.name)}（${n} 题）</option>`;
+    }).join('')}</optgroup>`).join('');
+  const dialog = document.createElement('dialog');
+  dialog.id = 'bank-import-dialog';
+  dialog.className = 'workspace-editor bank-import-dialog';
+  dialog.setAttribute('aria-labelledby', 'bank-import-title');
+  dialog.innerHTML = `<form class="workspace-editor-form">
+    <header><h2 id="bank-import-title">新建题库</h2><button type="button" class="btn ghost" data-close>取消</button></header>
+    <p class="sub" style="margin:0">建成后属于你的「个性化题库」，在「练习新题」里可以只练这个库；题目仍与全部题库共用，不会复制一份。</p>
+    <label class="fld">从试卷生成<select name="paper"><option value="">— 选择一套试卷 —</option>${options}</select></label>
+    <label class="fld">题库名称<input name="name" maxlength="40" placeholder="留空则用试卷名"></label>
+    <details class="bank-import-more"><summary>或者粘贴 JSON 自己指定题目</summary>
+      <label class="fld">题库文件（.json）<input type="file" accept="application/json,.json"></label>
+      <label class="fld">题库 JSON<textarea name="payload" rows="8" spellcheck="false" placeholder='{"id":"my-bank","name":"我的题库","group_label":"题集","groups":[{"key":"第一套","items":[{"qid":"123456789","no":1}]}]}'></textarea></label>
+      <p class="hub-muted">题目必须已经在题库里；只登记归属，不新增题目。</p>
+    </details>
+    <p class="sub" role="status"></p>
+    <div class="row"><button class="btn ok" type="submit">创建</button><button type="button" class="btn ghost" data-close>关闭</button></div>
+  </form>`;
+  const form = dialog.querySelector('form');
+  const status = form.querySelector('[role=status]');
+  const file = form.querySelector('input[type=file]');
+  const more = form.querySelector('.bank-import-more');
+  file.onchange = async () => {
+    const picked = file.files[0];
+    if (!picked) return;
+    if (picked.size > 4 * 1024 * 1024) { status.textContent = '文件超过 4MB，请拆分后再导入。'; return; }
+    form.elements.payload.value = await picked.text();
+    more.open = true;
+    status.textContent = '已读取文件，确认内容后点创建。';
+  };
+  form.querySelectorAll('[data-close]').forEach(b => b.onclick = () => dialog.close());
+  dialog.addEventListener('close', () => { dialog.remove(); if (trigger && trigger.isConnected) trigger.focus(); });
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const submit = form.querySelector('[type=submit]');
+    const payloadText = form.elements.payload.value.trim();
+    const paper = form.elements.paper.value;
+    if (!payloadText && !paper) { status.textContent = '请选择一套试卷，或粘贴题库 JSON。'; return; }
+    submit.disabled = true;
+    status.textContent = '正在创建…';
+    try {
+      let res;
+      if (payloadText) {
+        let payload;
+        try { payload = JSON.parse(payloadText); }
+        catch (e) { throw new Error('JSON 格式不对，请检查括号与逗号'); }
+        res = await POST('/api/qbanks/import', { bank: payload });
+      } else {
+        res = await POST('/api/qbanks/from-paper', { paper, name: form.elements.name.value.trim() });
+      }
+      const boot = await API('/api/bootstrap').catch(() => null);
+      if (boot) BOOT = boot;
+      dialog.close();
+      toast(`题库已创建：${(res.bank && res.bank.name) || form.elements.name.value || paper}（${res.total} 题）`);
+      viewSectionHub('bank');
+    } catch (e) {
+      status.textContent = e.message || '创建失败';
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+async function viewBankManage() {
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  const id = q.get('id') || '';
+  const onlyIgnored = q.get('view') === 'ignored';
+  loading('加载题库…');
+  let data;
+  try { data = await API('/api/qbanks'); } catch (e) { return fatal(e); }
+  const bank = id === 'builtin'
+    ? { ...data.builtin, id: 'builtin', name: '全部题库', intro: '没有归入任何题集的题目', groups: [] }
+    : (data.banks || []).find(x => x.id === id);
+  if (id && !bank) return fatal('没有这个题库');
+  const ignoredReq = API('/api/qbanks/ignored' + (id ? '?bank=' + encodeURIComponent(id) : ''));
+  let ignored;
+  try { ignored = await ignoredReq; } catch (e) { ignored = { rows: [] }; }
+  const admin = ME && ME.role === 'admin';
+  const title = bank ? bank.name : '已忽略题目';
+  app.innerHTML = `<div class="folio workspace bank-manage">
+    ${workspaceHead(title, bank ? '题库设置与已移出新题的题目' : '所有题库里被移出「练习新题」的题目', '#/bank', '题库')}
+    ${bank ? `<section class="workspace-panel bank-manage-head">
+      <div class="bank-manage-facts">
+        <div><span>题量</span><strong>${hubCount(bank.total)}</strong></div>
+        <div><span>已移出新题</span><strong>${hubCount(bank.ignored)}</strong></div>
+        <div><span>归属</span><strong class="bank-id">${bank.mine ? '我的题库' : '共享题集'}</strong></div>
+      </div>
+      <div class="row bank-manage-actions">
+        <a class="btn sm" href="#/browse?bank=${encodeURIComponent(bank.id)}">浏览本库</a>
+        <a class="btn sm ok" href="#/study?mode=new&bank=${encodeURIComponent(bank.id)}">练本库新题</a>
+        ${bank.id !== 'builtin' ? `<button type="button" class="btn sm ghost" id="bank-toggle-off">${bank.ignored >= bank.total ? '整库恢复进新题' : '整库移出新题'}</button>` : ''}
+        ${bank.mine ? '<button type="button" class="btn sm ghost danger" id="bank-drop">删除题库</button>' : ''}
+      </div>
+    </section>
+    ${(admin || bank.mine) && bank.id !== 'builtin' ? `<section class="workspace-panel">
+      <div class="workspace-panel-head"><h2>题库名称与页面内容</h2><span>只影响展示，不改题目</span></div>
+      <form class="bank-edit-form">
+        <label class="fld">名称<input name="name" maxlength="40" required value="${esc(bank.name)}"></label>
+        <label class="fld">简介<textarea name="intro" rows="3" maxlength="600" placeholder="这套题库的说明、来源或使用建议">${esc(bank.intro || '')}</textarea></label>
+        <div class="row"><button class="btn ok" type="submit">保存</button><span class="sub" role="status"></span></div>
+      </form>
+    </section>` : ''}` : ''}
+    <section class="workspace-panel">
+      <div class="workspace-panel-head"><h2>已忽略题目</h2><span>${ignored.rows.length} 条 · 不进练习新题，仍可浏览与复习</span></div>
+      ${ignored.rows.length ? `<ul class="bank-ignored-list">${ignored.rows.map(r => `<li>
+        <div><strong>${esc(r.stem || r.qid)}</strong><small>${esc(r.module || '')}${r.category ? ' / ' + esc(r.category) : ''} · ${esc(r.bank_name || '')}</small></div>
+        <button type="button" class="btn sm ghost" data-restore="${esc(r.qid)}" data-bank="${esc(r.bank_id || '')}">恢复进新题</button>
+      </li>`).join('')}</ul>` : '<p class="hub-data-message">没有忽略任何题目。</p>'}
+    </section>
+  </div>`;
+  const toggle = app.querySelector('#bank-toggle-off');
+  if (toggle && bank) toggle.onclick = async () => {
+    toggle.disabled = true;
+    try {
+      await POST('/api/qbanks/ignore', { bank: bank.id, on: bank.ignored >= bank.total ? 0 : 1 });
+      toast(bank.ignored >= bank.total ? '已恢复整库进入练习新题' : '已整库移出练习新题');
+      viewBankManage();
+    } catch (e) { toggle.disabled = false; toast('操作失败：' + (e.message || e)); }
+  };
+  const edit = app.querySelector('.bank-edit-form');
+  const drop = app.querySelector('#bank-drop');
+  if (drop && bank) drop.onclick = async () => {
+    if (!confirm(`删除题库「${bank.name}」？题目仍留在全部题库里。`)) return;
+    drop.disabled = true;
+    try {
+      await POST('/api/qbanks/delete', { id: bank.id });
+      BOOT = await API('/api/bootstrap').catch(() => BOOT);
+      toast('题库已删除');
+      location.hash = '#/bank';
+    } catch (e) {
+      drop.disabled = false;
+      toast('删除失败：' + (e.message || e));
+    }
+  };
+  if (edit) edit.onsubmit = async event => {
+    event.preventDefault();
+    const status = edit.querySelector('[role=status]');
+    const submit = edit.querySelector('[type=submit]');
+    submit.disabled = true;
+    status.textContent = '保存中…';
+    try {
+      const res = await POST('/api/qbanks/meta', { id: bank.id, name: edit.elements.name.value, intro: edit.elements.intro.value });
+      const boot = await API('/api/bootstrap');
+      BOOT = boot;
+      toast('题库信息已保存');
+      viewBankManage();
+    } catch (e) {
+      status.textContent = e.message || '保存失败';
+      submit.disabled = false;
+    }
+  };
+  app.querySelectorAll('[data-restore]').forEach(btn => btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      await POST('/api/qbanks/ignore', { bank: btn.dataset.bank, qids: [btn.dataset.restore], on: 0 });
+      toast('已恢复进练习新题');
+      viewBankManage();
+    } catch (e) { btn.disabled = false; toast('恢复失败：' + (e.message || e)); }
+  });
+}
+
+async function viewPapers() {
+  loading('加载试卷…');
+  let data;
+  try { data = await API('/api/exam/papers'); } catch (e) { return fatal(e); }
+  let filter = 'all';
+  const yearFilter = new URLSearchParams(location.hash.split('?')[1] || '').get('year') || '';
+  const rows = (data.rows || []).filter(x => x.complete);
+  const complete = rows;
+  app.innerHTML = `<div class="folio workspace papers-page">
+    ${workspaceHead('模拟考试习题', '按试卷拆分，整卷作答；题量与题库共用。', '#/bank', '题库')}
+    <section class="workspace-panel paper-summary">
+      <div class="paper-summary-facts">
+        <div><span>完整试卷</span><strong>${complete.length}</strong></div>
+      </div>
+      <div class="seg" id="paper-filter" role="radiogroup" aria-label="试卷类型">
+        <button type="button" class="seg-btn on" data-v="all" role="radio" aria-checked="true">全部</button>
+        <button type="button" class="seg-btn" data-v="guokao" role="radio" aria-checked="false">国考</button>
+        <button type="button" class="seg-btn" data-v="shengkao" role="radio" aria-checked="false">省考</button>
+      </div>
+      ${yearFilter ? `<a class="tag" href="#/papers">${esc(yearFilter)} 年 · 查看全部年份</a>` : ''}
+    </section>
+    <div id="paper-list" aria-live="polite"></div>
+  </div>`;
+  const list = app.querySelector('#paper-list');
+  const draw = () => {
+    let picked = filter === 'all' ? rows : rows.filter(x => x.exam_type === filter);
+    if (yearFilter) picked = picked.filter(x => String(x.year || '') === String(yearFilter));
+    if (!picked.length) { list.innerHTML = '<div class="workspace-panel empty">没有符合条件的试卷。</div>'; return; }
+    const byYear = new Map();
+    picked.forEach(p => { const k = p.year || '其他'; if (!byYear.has(k)) byYear.set(k, []); byYear.get(k).push(p); });
+    list.innerHTML = [...byYear.entries()].sort((a, b) => String(b[0]).localeCompare(String(a[0])))
+      .map(([year, group]) => `<section class="paper-year">
+        <h2>${esc(year)} 年<span>${group.length} 套</span></h2>
+        <div class="paper-grid">${group.map(p => {
+          const missing = Math.max(0, (+p.total || 0) - (+p.items || 0));
+          const state = p.complete ? `<span class="tag ok">完整 ${p.total} 题</span>`
+            : p.imported ? `<span class="tag warn">缺 ${missing} 题</span>` : '<span class="tag warn">未校验完整度</span>';
+          return `<article class="paper-card">
+            <div class="paper-card-top">${state}${p.locked ? '<span class="tag warn">已锁定日常练习</span>' : ''}<small>${p.minutes} 分钟</small></div>
+            <strong>${esc(p.name)}</strong>
+            <small>${esc(p.region || '')}${p.year ? ' · ' + esc(p.year) : ''} · 共 ${p.items || 0} 题</small>
+            <button type="button" class="btn sm ${p.complete ? 'ok' : ''}" data-paper="${esc(p.id)}" data-type="${esc(p.exam_type)}" ${p.complete ? '' : 'disabled'}>
+              ${p.complete ? '整卷作答' : '题目未补齐'}</button>
+          </article>`;
+        }).join('')}</div>
+      </section>`).join('');
+    list.querySelectorAll('[data-paper]').forEach(btn => btn.onclick = () => {
+      const paper = rows.find(x => String(x.id) === btn.dataset.paper);
+      if (!paper) return;
+      startSession({ mode: 'exam', examType: btn.dataset.type, paper: paper.id,
+        answerMode: 'deferred', title: paper.name });
+    });
+  };
+  draw();
+  app.querySelectorAll('#paper-filter .seg-btn').forEach(btn => btn.onclick = () => {
+    filter = btn.dataset.v;
+    app.querySelectorAll('#paper-filter .seg-btn').forEach(x => {
+      const on = x === btn; x.classList.toggle('on', on); x.setAttribute('aria-checked', String(on));
+    });
+    draw();
+  });
+}
+
+
+let navDue = 0;
+function syncDueNav(count) {
+  navDue = Number(count) || 0;
+  document.querySelectorAll('.nav-due').forEach(dot => {
+    dot.hidden = true;
+    dot.textContent = '';
+    dot.removeAttribute('aria-label');
+  });
+}
+function syncNavActive(hash) {
+  const active = navHrefFor(hash);
+  document.querySelectorAll('#nav a, #mobile-nav a').forEach(link => {
+    const on = link.getAttribute('href') === active;
+    link.classList.toggle('active', on);
+    if (on) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
 }
 
 function isTeacher() { return false; }   // 陪伴者已融合为普通账号功能，不再有只读角色
@@ -5599,31 +7064,22 @@ function isTeacher() { return false; }   // 陪伴者已融合为普通账号功
 function renderNav() {
   const navEl = document.getElementById('nav'); if (!navEl) return;
   const cur = (location.hash || '#/').split('?')[0];
-  // 代看时只留数据类入口：练习 / 复习 / 模考 / 设置 / 陪伴者都收起来
-  const order = VIEWAS ? getNavOrder().filter(h => VIEWAS_NAV_OK.indexOf(h) >= 0) : getNavOrder();
-  navEl.innerHTML = order.map(href => {
-    const it = navItemByHref(href) || { href, label: href };
-    const dot = it.dot ? `<span class="nav-dot" id="${it.dot}" style="display:none"></span>` : '';
-    return `<a href="${it.href}"${it.href === cur ? ' class="active"' : ''}>${esc(it.label)}${dot}</a>`;
-  }).join('');
+  const visibleItems = PRIMARY_NAV.filter(([href]) => !VIEWAS || href === '#/' || href === '#/bank');
+  navEl.innerHTML = visibleItems.map(([href, label, icon]) => `<a href="${href}" title="${label}">
+    ${uiIcon(icon)}<span class="nav-name">${label}</span>
+    ${href === '#/learn' ? '<span class="nav-due" hidden></span>' : ''}
+    ${href === '#/coach' ? '<span class="nav-dot" id="nav-push-dot" style="display:none"></span>' : ''}
+  </a>`).join('');
+  const mobileNav = document.getElementById('mobile-nav');
+  mobileNav.innerHTML = visibleItems
+    .map(([href, label, icon]) => `<a href="${href}">
+      <span class="mobile-nav-icon">${uiIcon(icon)}${href === '#/learn' ? '<span class="nav-due" hidden></span>' : ''}${href === '#/coach' ? '<span class="nav-dot" id="mobile-push-dot" style="display:none"></span>' : ''}</span>
+      <span>${label}</span>
+    </a>`).join('');
+  syncNavActive(cur);
+  syncDueNav(navDue);
   refreshEncDot();
   refreshPushDot();
-}
-
-/* 设置页的排序编辑器：一行一个功能项，↑↓ 立即换位并落盘（手机端同样是点按，不依赖拖拽） */
-function renderNavOrderEditor() {
-  const box = document.getElementById('st-navorder'); if (!box) return;
-  const order = getNavOrder();
-  box.innerHTML = order.map((href, i) => {
-    const it = navItemByHref(href) || { label: href, href: href };
-    return `<div class="no-row" data-href="${esc(href)}">
-      <span class="no-idx">${i + 1}</span>
-      <span class="no-name">${esc(it.label)}</span>
-      <span class="no-btns">
-        <button type="button" class="btn ghost sm no-up" title="上移" aria-label="把「${esc(it.label)}」上移"${i === 0 ? ' disabled' : ''}>↑</button>
-        <button type="button" class="btn ghost sm no-dn" title="下移" aria-label="把「${esc(it.label)}」下移"${i === order.length - 1 ? ' disabled' : ''}>↓</button>
-      </span></div>`;
-  }).join('');
 }
 
 function agoIso(ts) {
@@ -5785,12 +7241,16 @@ async function viewCoach() {
   const meName = (ME && (ME.name || ME.username)) || '我';
 
   app.innerHTML = `
-  <h1 style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">陪伴者
-    <a class="btn ghost" href="#/coach/encourage" style="font-size:13px;padding:5px 12px">💌 鼓励信息</a></h1>
-  <p class="sub">和信任的人互相陪伴：把自己的链接码给对方，或录入对方的链接码，就能互看学习情况、互相推题。<b>点任意一张卡就进入他的视角</b>——看到的总览、统计、错题本、收藏都和他自己打开时一模一样，区别只有一个：不能替他答题、记笔记或改设置。</p>
-
-  <div class="card" style="max-width:760px">
-    <h2 style="margin-top:0">🔑 我的链接码</h2>
+  <div class="folio workspace folio-coach">
+  ${workspaceHead('陪伴圈', '查看彼此的学习进度，互相推题。', '', '', `<a class="btn ghost" href="#/coach/encourage">鼓励信息 ${uiIcon('arrow')}</a>`)}
+  <section class="folio-peers" aria-labelledby="folio-peers-title">
+    <h2 id="folio-peers-title">我的陪伴对象 <small>${peers.length}</small></h2>
+    ${peers.length ? `<div class="grid g3 tgrid">${peers.map(p => coachCard(p)).join('')}</div>`
+      : '<p class="sub">还没有陪伴对象。分享自己的链接码，或用对方的用户名和链接码添加。</p>'}
+  </section>
+  <div class="folio-coach-forms">
+  <div class="card">
+    <h2>我的链接码</h2>
     <p class="sub" style="margin:0 0 10px">别人用「你的用户名 + 这个链接码」就能把你加为陪伴对象，<b>不需要密码</b>。链接码 2-8 位字母或数字，可随时改。</p>
     <div class="row" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
       <label class="fld">我的用户名<input value="${esc((ME && ME.username) || '')}" readonly size="14" style="opacity:.75"></label>
@@ -5803,9 +7263,9 @@ async function viewCoach() {
       : '还没有设置链接码，别人暂时不能加你。'}</p>
   </div>
 
-  <div class="card" style="max-width:760px;margin-top:16px">
-    <h2 style="margin-top:0">➕ 添加陪伴者 / 陪伴对象</h2>
-    <p class="sub" style="margin:0 0 10px">填对方的<b>用户名 + 链接码</b>（对方在自己的「陪伴者」页能看到）。绑定后是双向的：你能看对方，对方也能看你，双方可以互相推题。</p>
+  <div class="card">
+    <h2>添加陪伴对象</h2>
+    <p class="sub" style="margin:0 0 10px">填写对方的用户名和链接码。添加后，双方可以互看进度和推题。</p>
     <div class="row" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
       <label class="fld">对方用户名<input id="co-u" size="16" autocomplete="off"></label>
       <label class="fld">对方的链接码<input id="co-c" size="10" maxlength="8" autocomplete="off"></label>
@@ -5813,18 +7273,17 @@ async function viewCoach() {
     </div>
   </div>
 
-  <h2>👥 我的陪伴圈（${peers.length}）</h2>
-  ${peers.length ? `<div class="grid g3 tgrid">${peers.map(p => coachCard(p)).join('')}</div>`
-      : `<div class="card"><p class="sub" style="margin:0">还没有陪伴关系。把你的链接码给对方，或者填对方的用户名 + 链接码添加。</p></div>`}
-
-  <h2>📥 收到的推题${inD.unread ? `（<span style="color:var(--warn)">${inD.unread} 条未读</span>）` : ''}</h2>
-  ${inbox.length ? `<div class="card">${inbox.map(x => pushRow(x, 'in')).join('')}</div>`
-      : '<div class="card"><p class="sub" style="margin:0">还没有收到推题。对方在任意题目界面点「推题」推给你，就会出现在这里。</p></div>'}
-
-  <h2>📤 我推出的题（${outbox.length}）</h2>
-  ${outbox.length ? `<div class="card">${outbox.map(x => pushRow(x, 'out')).join('')}</div>`
-      : '<div class="card"><p class="sub" style="margin:0">还没有推过题。做题时点右侧「📤 推题」就能把这道题推给陪伴圈里的人。</p></div>'}
-  <p class="sub" id="co-updated" style="margin-top:14px"></p>`;
+  </div>
+  <div class="folio-coach-mail">
+    <section class="workspace-panel"><h2>收到的推题 <small>${inbox.length} 条${inD.unread ? ` · ${inD.unread} 条未读` : ''}</small></h2>
+      ${inbox.length ? inbox.map(x => pushRow(x, 'in')).join('') : '<p class="sub">对方推给你的题目会出现在这里。</p>'}
+    </section>
+    <section class="workspace-panel"><h2>我推出的题 <small>${outbox.length} 条</small></h2>
+      ${outbox.length ? outbox.map(x => pushRow(x, 'out')).join('') : '<p class="sub">在题目详情点「推题」，就能把题目发给陪伴对象。</p>'}
+    </section>
+  </div>
+  ${encHtml(enc.items)}
+  <p class="sub" id="co-updated" style="margin-top:14px"></p></div>`;
   app.querySelectorAll('[data-pushback]').forEach(b => b.onclick = () => openPushDialog(+b.dataset.pushback, '', '把这道题推回去', b.dataset.to || ''));
 
   const codeEl = document.getElementById('co-code');
@@ -6040,10 +7499,12 @@ async function viewTeacherEncourage() {
   ]);
   const list = st.students || []; const items = mine.items || [];
   app.innerHTML = `
-  <h1>鼓励信息</h1>
-  <p class="sub">发布后会显示在陪读的<b>总览面板顶部</b>，支持文字 + 一张照片。</p>
-  <div class="card" style="max-width:720px">
-    <div class="row" style="margin-bottom:12px">
+  <div class="folio workspace">
+  ${workspaceHead('鼓励信息', '寄语会显示在对方的总览，可附一张照片。', '#/coach', '陪伴圈')}
+  <div class="workspace-exam-grid">
+  <section class="workspace-panel">
+    <h2>写寄语</h2>
+    <div class="row" style="margin:10px 0 12px">
       <label class="fld">发给
         <select id="te-target">
           <option value="*">全部陪读</option>
@@ -6062,10 +7523,9 @@ async function viewTeacherEncourage() {
     </div>
     <div id="te-prev"></div>
     <button class="btn ok" id="te-send" style="margin-top:12px">发布到陪读主页</button>
-  </div>
-
-  <div class="card" style="max-width:720px;margin-top:16px">
-    <h2 style="margin-top:0">已发布 <span class="sub" style="font-weight:400;font-size:13px">· 点「回复」可以接着聊</span></h2>
+  </section>
+  <section class="workspace-panel">
+    <h2>已发布</h2>
     <div id="te-list">${items.length ? items.map(e => `
       <div class="enc-box" data-id="${e.id}">
         <div class="enc-item">
@@ -6088,7 +7548,7 @@ async function viewTeacherEncourage() {
       : `<div class="enc-threads"><div class="enc-th-none">还没有陪读回复过这条寄语。</div></div>`}
       </div>`).join('') : '<p class="sub" style="margin:0">还没有发布过鼓励信息。</p>'}
     </div>
-  </div>`;
+  </section></div></div>`;
 
   let img = '';
   const prev = document.getElementById('te-prev');
@@ -6308,14 +7768,15 @@ async function refreshEncDot() {
 
 /* 侧栏推题未读角标 */
 async function refreshPushDot() {
-  const el = document.getElementById('nav-push-dot'); if (!el) return;
-  if (!tok() || VIEWAS) { el.style.display = 'none'; return; }
-  try {
-    const d = await API('/api/push/list?box=in');
-    const n = (d && d.unread) || 0;
-    if (n > 0) { el.textContent = n > 99 ? '99+' : n; el.style.display = 'inline-flex'; }
-    else el.style.display = 'none';
-  } catch (e) { el.style.display = 'none'; }
+  if (!document.getElementById('nav-push-dot') || !tok() || VIEWAS) return;
+  let count = 0;
+  try { count = (await API('/api/push/list?box=in')).unread || 0; } catch (e) { }
+  if (VIEWAS) return;
+  document.querySelectorAll('#nav-push-dot, #mobile-push-dot').forEach(dot => {
+    dot.textContent = count > 99 ? '99+' : count;
+    dot.style.display = count ? 'inline-flex' : 'none';
+    dot.setAttribute('aria-label', `${count} 条未读推题`);
+  });
 }
 
 /* ---------- 推题：任意习题界面都能把当前题推给陪伴圈里的人 ---------- */
@@ -6446,8 +7907,13 @@ function liveStart() {
 function syncUserChip() {
   const el = document.getElementById('user-name'); if (!el) return;
   const nm = ME ? (ME.name || ME.username) : '';
-  el.textContent = ME ? nm : '未登录';
-  el.title = ME ? '点击切换 / 新建账号' : '点击登录';
+  el.setAttribute('aria-label', ME ? `切换账号，当前账号：${nm}` : '登录或新建账号');
+  el.title = ME ? '切换账号' : '登录或新建账号';
+  const brandName = document.getElementById('brand-name');
+  brandName.textContent = nm || '考公脑库';
+  const brand = brandName.closest('.brand');
+  brand.querySelector('.brand-mark').textContent = nm ? (Array.from(nm.trim())[0] || '户') : '考';
+  syncWorkspaceSignature();
 }
 
 function onLoginOk(d) {
@@ -6460,31 +7926,39 @@ function onLoginOk(d) {
 function showLogin(msg) {
   document.querySelectorAll('.modal-mask').forEach(m => m.remove());
   const box = document.createElement('div');
-  box.className = 'modal-mask';
-  box.innerHTML = `<div class="modal card">
-    <h2 style="margin-top:0">🔐 考公脑库</h2>
-    <p class="sub" style="margin-bottom:14px">${msg ? esc(msg) + '<br>' : ''}登录后使用，各账号的学习数据相互隔离。</p>
-    <div class="row" style="gap:8px;margin-bottom:12px">
-      <button class="qtool on" id="lg-tab-login">登录</button>
-      <button class="qtool" id="lg-tab-reg">注册新账号</button>
+  box.className = 'modal-mask auth-mask';
+  box.innerHTML = `<div class="modal card auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-heading"><span class="brand-mark" aria-hidden="true">考</span><div>
+      <h2 id="auth-title">考公脑库</h2><p>登录后可在不同设备继续学习</p>
+    </div></div>
+    ${msg ? `<p class="auth-notice" role="status">${esc(msg)}</p>` : ''}
+    <div class="auth-tabs" aria-label="账号操作">
+      <button type="button" class="qtool on" id="lg-tab-login" aria-pressed="true">登录</button>
+      <button type="button" class="qtool" id="lg-tab-reg" aria-pressed="false">注册账号</button>
     </div>
-    <label class="fld" style="display:block;margin-bottom:8px">用户名<input id="lg-user" size="20" autocomplete="username"></label>
-    <label class="fld" style="display:block;margin-bottom:8px">密码<input id="lg-pw" type="password" size="20" autocomplete="current-password"></label>
-    <label class="fld" id="lg-name-wrap" style="display:none;margin-bottom:8px">昵称（可留空）<input id="lg-name" size="20" maxlength="12"></label>
-    <button class="btn ok" id="lg-go" style="width:100%">登录</button>
+    <label class="fld">用户名<input id="lg-user" autocomplete="username"></label>
+    <label class="fld">密码<input id="lg-pw" type="password" autocomplete="current-password"></label>
+    <label class="fld" id="lg-name-wrap" style="display:none">昵称（选填）<input id="lg-name" maxlength="12"></label>
+    <p id="lg-reg-hint" class="auth-foot" hidden>用户名 2–20 字，密码至少 6 位。</p>
+    <button type="button" class="btn ok" id="lg-go">登录</button>
     <div class="guest-sep"><span>或</span></div>
-    <button class="btn guest" id="lg-guest" style="width:100%">🚪 游客模式 · 免注册直接使用</button>
-    <p class="sub" style="margin:12px 0 0;font-size:12px">💡 首次使用点「注册新账号」。用户名 2-20 字，密码至少 6 位。<br><b>手机和电脑要看到同一份进度，请两台设备都走「登录」并输入同一个用户名和密码</b>；游客模式是每台设备各自独立的新身份，彼此不通，也不会自动合并。</p>
+    <button type="button" class="btn ghost" id="lg-guest">以游客身份开始 ${uiIcon('arrow')}</button>
+    <p class="auth-foot">游客的学习记录按设备保存，不会跨设备同步。</p>
   </div>`;
   document.body.appendChild(box);
   const $ = id => box.querySelector('#' + id);
   let mode = 'login';
   const setMode = m => {
     mode = m;
-    $('lg-tab-login').classList.toggle('on', m === 'login');
-    $('lg-tab-reg').classList.toggle('on', m === 'reg');
-    $('lg-go').textContent = m === 'login' ? '登录' : '注册并进入';
-    $('lg-name-wrap').style.display = m === 'reg' ? 'block' : 'none';
+    const registering = m === 'reg';
+    $('lg-tab-login').classList.toggle('on', !registering);
+    $('lg-tab-reg').classList.toggle('on', registering);
+    $('lg-tab-login').setAttribute('aria-pressed', String(!registering));
+    $('lg-tab-reg').setAttribute('aria-pressed', String(registering));
+    $('lg-go').textContent = registering ? '注册并进入' : '登录';
+    $('lg-name-wrap').style.display = registering ? 'block' : 'none';
+    $('lg-reg-hint').hidden = !registering;
+    $('lg-pw').autocomplete = registering ? 'new-password' : 'current-password';
     const gb = $('lg-guest'); if (gb) gb.style.display = '';
     const sep = box.querySelector('.guest-sep'); if (sep) sep.style.display = '';
   };
@@ -6672,7 +8146,6 @@ function collectPrefs() {
     sessionSize: loadSessionSize(),
     rmouse: getRmouse() ? 1 : 0,
     seen: loadSeen(),
-    navOrder: getNavOrder(),
   };
 }
 function applyPrefs(d) {
@@ -6716,8 +8189,6 @@ function applyPrefs(d) {
       d.seen.forEach(q => s.add(String(q)));
       try { localStorage.setItem('kg_seen', JSON.stringify(Array.from(s).slice(-800))); } catch (e) { }
     }
-    // 功能栏顺序：账号里存过就按账号来（手机 / 电脑同一份）
-    if (Array.isArray(d.navOrder) && d.navOrder.length) setNavOrder(d.navOrder, true);
     ok = true;
   } catch (e) { /* 云端数据格式异常时忽略该项，不影响本地 */ }
   return ok;
@@ -6778,6 +8249,9 @@ async function prefsFlush() {
 
   const un = document.getElementById('user-name'); if (un) un.onclick = () => openUserMenu();
   syncUserChip();
+  const profile = document.getElementById('workspace-profile');
+  profile.onclick = () => openWorkspaceEditor('signature', profile);
+  loadWorkspacePrefs();
   renderNav();       // 陪伴者账号只显示「陪读看板 / 鼓励信息」，陪读显示原有导航
   if (VIEWAS) { try { renderCoachShell(); } catch (e) { } }   // 刷新后仍停在上次查看的那个人
   showAnnouncementIfNeeded();
