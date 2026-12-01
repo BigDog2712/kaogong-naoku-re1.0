@@ -585,6 +585,69 @@ def recalc_study_time(uid=None, dry=False):
             "before_ms": before_total, "after_ms": after_total, "preview": preview}
 
 
+AI_SNAPSHOT = os.path.join(HERE, "ai-analysis.json.gz")
+
+
+def ensure_ai_analysis():
+    """题库结构化解析（questions.ai_json）自愈。
+
+    背景：ai_json 是 v1.12.0 才加的列，只随本地题库与应用发布，不入 GitHub 的
+    分卷（分卷保持上游原样）。于是「重新用 assemble_db.py 合库 → 覆盖 kaogong.db」
+    就会把 1.5 万条结构化解析整片抹掉，页面上就是「AI 解析没了」的倒退。
+
+    这里只做两件事：缺列就补列；整库一条都没有时，从随包的
+    ai-analysis.json.gz 一次性灌回去。已有数据一律不动。
+    """
+    if not os.path.exists(DB_PATH):
+        return
+    need_col = False
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(questions)")}
+            if "ai_json" not in cols:
+                need_col = True
+                for col in ("ai_json", "ai_model", "ai_at"):
+                    if col not in cols:
+                        c.execute("ALTER TABLE questions ADD COLUMN %s TEXT" % col)
+                c.commit()
+            filled = c.execute("SELECT COUNT(*) FROM questions WHERE IFNULL(ai_json,'')<>''").fetchone()[0]
+        finally:
+            c.close()
+    except Exception as e:
+        print("[ai] 题库列检查失败（不影响启动）:", e)
+        return
+    if filled or not os.path.exists(AI_SNAPSHOT):
+        if need_col:
+            print("[ai] 题库已补 ai_json 系列列（暂无解析数据）")
+        return
+    import gzip
+    try:
+        with gzip.open(AI_SNAPSHOT, "rb") as f:
+            items = json.loads(f.read().decode("utf-8"))
+    except Exception as e:
+        print("[ai] 解析快照读取失败:", e)
+        return
+    rows = []
+    for it in items:
+        qid = str(it.get("qid") or "").strip()
+        ai = it.get("ai")
+        if qid and isinstance(ai, dict) and ai.get("blocks"):
+            rows.append((json.dumps(ai, ensure_ascii=False), "restore", qid))
+    if not rows:
+        return
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=60)
+        try:
+            c.executemany("UPDATE questions SET ai_json=?,ai_model=IFNULL(ai_model,'restore') WHERE qid=?", rows)
+            c.commit()
+        finally:
+            c.close()
+        print(f"[ai] 已从快照恢复结构化解析 {len(rows)} 条")
+    except Exception as e:
+        print("[ai] 解析快照导入失败:", e)
+
+
 def ensure_study_time_recalc():
     """发版后自动跑一次历史重算（只跑一次，标记写进 settings）。"""
     if get_setting(STUDY_RECALC_KEY) == "1":
@@ -1490,6 +1553,13 @@ def ensure_tables():
         db().commit()
     except Exception:
         pass
+    # 模考记录也记下「这场考试对应哪一组作答」：回溯里删掉整卷记录时，
+    # 模考成绩表里的那一行要跟着消失，反之亦然。
+    try:
+        db().execute("ALTER TABLE exam_history ADD COLUMN gid TEXT DEFAULT ''")
+        db().commit()
+    except Exception:
+        pass
     # ---------- 模拟考试的「整卷」清单（跟着题库走，建在 qdb 里） ----------
     # papers/paper_items 是导入试卷时写下的：这份卷子有哪些题、按什么顺序排。
     # 题库文件只读时会建表失败，模拟考试自动退回「按 questions.paper 聚合」的老口径。
@@ -1621,11 +1691,10 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("优化：总览主卡片突出今日总复习时长，已学习、待复习贴右侧并同时显示今日与累计；\n"
-                     "优化：题库的锁定试卷管理并入全部题库，已锁定试卷在整卷作答左侧显示锁图标，点按即可加锁或解锁；\n"
-                     "优化：今日正确率、历史正确率与各模块正确率恒常显示，不再需要手动勾选；\n"
-                     "修复：总览卡片蒙版显示发灰发脏、内容超出时下半截缺背景的问题；模块进度改为名称、数量、进度三行；\n"
-                     "修复：今日目标按新题统计；每日复习上限改为每日复习目标，完成目标后仍可继续复习。\n"
+APP_RELEASE_NOTES = ("新增：模考记录可删除，删除整卷作答时这场考试的成绩一并消失；\n"
+                     "修复：AI解析卡片丢失的问题已恢复；\n"
+                     "修复：暗色模式下公式图里的数字与符号显示为黑色、看不清；\n"
+                     "修复：整卷作答里没作答的题不再计入正确率，也不会进入复习计划。\n"
                      "刷新页面即可生效。")
 
 
@@ -2582,6 +2651,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/review/settings": self.api_review_settings,
             "/api/doubt": self.api_doubt,
             "/api/exam/submit": self.api_exam_submit,
+            "/api/exam/delete": self.api_exam_delete,
             "/api/users/rename": self.api_users_rename,
             "/api/users/delete": self.api_users_delete,
             "/api/account/reset-practice": self.api_account_reset,
@@ -3700,7 +3770,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/exam/history":
             uid = need_uid(g("token"))
-            rows = q_all("SELECT * FROM exam_history WHERE user_id=? ORDER BY id DESC LIMIT 30", (uid,))
+            rows = q_all("""SELECT id,title,total,correct,score,duration,ts,IFNULL(gid,'') gid
+                              FROM exam_history WHERE user_id=? ORDER BY id DESC LIMIT 30""", (uid,))
             return self._send(200, {"rows": rows})
 
         if path == "/api/exam/config":
@@ -4099,14 +4170,19 @@ class Handler(BaseHTTPRequestHandler):
                     correct = 1 if it.get("correct") else 0
                 ms = max(0, min(6 * 3600 * 1000, _int(it.get("ms"), 0)))
                 pos = _int(it.get("pos"), 0)
+                # skip=1 表示「这题没作答」：只留一行「本组有它、当时空着」的痕迹，
+                # 不写判分时间 → 不计入今日完成题数/正确率，也不参与「做过」的判断；
+                # 冲突更新时用 COALESCE 保住先前已判分的时间，别把答过的题改回未答。
+                graded = None if it.get("skip") else ts
                 db().execute("""INSERT INTO practice_items(gid,uid,qid,pos,choice,answer,correct,timeout,ms,graded_at)
                                 VALUES(?,?,?,?,?,?,?,?,?,?)
                                 ON CONFLICT(gid,qid) DO UPDATE SET
                                   choice=excluded.choice, answer=excluded.answer,
                                   correct=excluded.correct, timeout=excluded.timeout,
-                                  ms=excluded.ms, graded_at=excluded.graded_at,
+                                  ms=excluded.ms,
+                                  graded_at=COALESCE(excluded.graded_at, practice_items.graded_at),
                                   pos=CASE WHEN excluded.pos>0 THEN excluded.pos ELSE practice_items.pos END""",
-                             (gid, uid, qid, pos, choice, ans, correct, timeout, ms, ts))
+                             (gid, uid, qid, pos, choice, ans, correct, timeout, ms, graded))
             if p.get("finish"):
                 db().execute("""UPDATE practice_groups SET state='done', ended=?, total_ms=?
                                 WHERE gid=? AND uid=?""",
@@ -4225,6 +4301,17 @@ class Handler(BaseHTTPRequestHandler):
         gp = q_one("SELECT * FROM practice_groups WHERE gid=? AND uid=?", (gid, uid))
         if not gp:
             return self._send(404, {"error": "没有这组练习记录"})
+        r = self._delete_group(uid, gp)
+        return self._send(200, {"ok": True, "gid": gid, **r})
+
+    def _delete_group(self, uid, gp):
+        """删掉一整组作答（组 + 逐题 + 交卷写下的评分 + 学习时长 + 关联模考成绩）。
+
+        已交卷的也能删：用户口径是「这组当作没发生过」，题退回未作答、不留在复习里。
+        撤回评分由 _undo_group_grades 做：只撤「正好是这题最新一笔」，
+        之后又复习过的题保留后来的进度，宁可留一次成绩也不误删。
+        """
+        gid = gp["gid"]
         items = q_all("""SELECT qid, IFNULL(ms,0) ms, IFNULL(dropped,0) dropped,
                                 IFNULL(graded_at,'') graded_at
                            FROM practice_items WHERE gid=?""", (gid,))
@@ -4232,11 +4319,17 @@ class Handler(BaseHTTPRequestHandler):
         group_ms = sum(int(x["ms"] or 0) for x in items
                        if not int(x["dropped"] or 0) and x["graded_at"])
         is_review = (gp["mode"] == "review")
-        undo_n = 0
         with _LOCK:
             undo_n = self._undo_group_grades(uid, gp, items)
             db().execute("DELETE FROM practice_items WHERE gid=?", (gid,))
             db().execute("DELETE FROM practice_groups WHERE gid=? AND uid=?", (gid, uid))
+            # 同一组的模考成绩一起删：整卷作答在「模考记录」里也有一行，
+            # 只删回溯不删成绩，用户看到的就是「删了但成绩还在」。
+            try:
+                db().execute("DELETE FROM exam_history WHERE user_id=? AND IFNULL(gid,'')=?",
+                             (uid, gid))
+            except Exception as e:
+                print("[practice] 删除模考成绩失败:", e)
             self._deduct_group_study(uid, (gp["started"] or "")[:10], group_ms, is_review)
             # 「近期已做过」清单也要把这几道题拿掉，否则它们仍被排除在新题之外，
             # 换了设备同步回来还会继续排除——用户在别处看到的就是「删了还是抽不到」。
@@ -4254,9 +4347,32 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     print("[practice] 清理已做清单失败:", e)
             db().commit()
-        return self._send(200, {"ok": True, "gid": gid,
-                                "questions": len(qids), "undo_grades": undo_n,
-                                "study_ms": group_ms, "qids": qids})
+        return {"questions": len(qids), "undo_grades": undo_n,
+                "study_ms": group_ms, "qids": qids}
+
+    def api_exam_delete(self, p):
+        """删一条模考记录。带了 gid 就连那场考试的作答组一起删（题退回未作答）。"""
+        uid = need_uid(p.get("token"))
+        hid = _int(p.get("id"), 0)
+        row = q_one("SELECT id, IFNULL(gid,'') gid FROM exam_history WHERE id=? AND user_id=?",
+                    (hid, uid))
+        if not row:
+            return self._send(404, {"error": "没有这条模考记录"})
+        out = {"ok": True, "id": hid, "gid": row["gid"], "questions": 0}
+        gid = (row["gid"] or "").strip()
+        if gid:
+            gp = q_one("SELECT * FROM practice_groups WHERE gid=? AND uid=?", (gid, uid))
+            if gp:
+                out.update(self._delete_group(uid, gp))   # 里面会顺手删掉这条成绩
+            else:
+                with _LOCK:
+                    db().execute("DELETE FROM exam_history WHERE id=? AND user_id=?", (hid, uid))
+                    db().commit()
+        else:
+            with _LOCK:
+                db().execute("DELETE FROM exam_history WHERE id=? AND user_id=?", (hid, uid))
+                db().commit()
+        return self._send(200, out)
 
     def api_practice_abort(self, p):
         """放弃本组：当作这组没发生过。
@@ -4683,10 +4799,12 @@ class Handler(BaseHTTPRequestHandler):
             # 这里只补一条模考历史，避免同一道题被记两遍进度。
             total = max(0, _int(p.get("total"), 0)) or total
             correct = max(0, _int(p.get("correct"), 0))
+            gid = (p.get("gid") or "").strip()[:40]
             score = round(correct / total * 100, 1) if total else 0
             with _LOCK:
-                db().execute("""INSERT INTO exam_history(title,total,correct,score,duration,ts,user_id)
-                                VALUES(?,?,?,?,?,?,?)""", (title, total, correct, score, duration, now(), uid))
+                db().execute("""INSERT INTO exam_history(title,total,correct,score,duration,ts,user_id,gid)
+                                VALUES(?,?,?,?,?,?,?,?)""",
+                             (title, total, correct, score, duration, now(), uid, gid))
                 db().commit()
             return self._send(200, {"ok": True, "total": total, "correct": correct, "score": score})
         eqids = [resolve_qid(int(it.get("id", 0) or 0)) for it in items]
@@ -6005,6 +6123,10 @@ def main():
         _migrate_backup_layout()  # 历史备份收归服务端统一目录，并清掉已废弃的路径设置
         ensure_single_admin()      # 只校验/收敛已有管理员，绝不自动新建账号
         ensure_release_announcement()
+        try:
+            ensure_ai_analysis()   # 题库结构化解析：缺列补齐，整库为空时从随包快照恢复
+        except Exception as e:
+            print(f"[WARN] AI 解析自愈失败（不影响启动）: {e}")
         try:
             ensure_study_time_recalc()   # 只跑一次：按「逐题作答 + 看解析」重建历史学习时长
         except Exception as e:

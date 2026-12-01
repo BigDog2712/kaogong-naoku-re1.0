@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261130u';
+const APP_VER = 're1.2.0-preview.20261202a';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -3057,7 +3057,7 @@ function renderDeferredAct() {
 async function deferredSubmit(force) {
   const S = state.session; if (!S || S.submitted) return;
   const unanswered = S.queue.filter(c => !S.answers[c.id]).length;
-  if (!force && unanswered && !confirm(`还有 ${unanswered} 题未作答，未答题将按答错计入。确定交卷吗？`)) return;
+  if (!force && unanswered && !confirm(`还有 ${unanswered} 题未作答。未作答的题只记为「未答」，不计入正确率，也不会进入复习计划。确定交卷吗？`)) return;
   stopLimitTimer();
   const cur = S.queue[S.idx];
   if (cur) S.spent[cur.id] = Math.max(S.spent[cur.id] || 0, qElapsed(S));
@@ -3084,15 +3084,19 @@ async function deferredSubmit(force) {
     const right = !!(chosen && chosen === f.answer);
     return {
       card: c, full: f, chosen, right, ms: S.spent[c.id] || 0,
-      grade: right ? 4 : 1,          // 默认强度：答对=一般，答错/未答=忘记
+      // 没选任何选项的题＝没打过：不算做过、不进复习，也不写进错题本（grade 只对已答的题生效）
+      answered: !!chosen,
+      grade: right ? 4 : 1,          // 默认强度：答对=一般，答错=忘记
       rated: false,
     };
   });
   // 先答后对也有记忆曲线了：交卷时不写死分数，复盘页用 1/2/3/4 自评记忆强度后写入复习计划；
   // 一直没自评的题，在离开报告/关页面时按默认强度补写，保证智能复习与错题本不漏记。
   // 回溯：交卷这一刻的选择就是「对答案时的状态」，一次性落库，之后再自评也不会改它。
+  // skip=1 的题只留「这一组有它、当时没答」的痕迹，不写判分时间，不计入今日题数与正确率。
   await markPractice(S, results.map((r, i) => ({
     qid: r.card.qid, choice: r.chosen || '', correct: r.right ? 1 : 0,
+    skip: r.chosen ? 0 : 1,
     timeout: (S.timeouts && S.timeouts[r.card.id]) ? 1 : 0,
     ms: r.ms || 0, pos: i + 1,
   })), { finish: 1, total_ms: Math.round(allElapsed(S) || 0) });
@@ -3102,7 +3106,7 @@ async function deferredSubmit(force) {
   // 这里不能重复写入记忆曲线）。放在后台发，失败不影响报告展示。
   if (S.mode === 'exam') {
     POST('/api/exam/submit', {
-      record_only: 1,
+      record_only: 1, gid: S.gid || '',
       title: (S.examMeta && S.examMeta.title) || (S.cfg && S.cfg.title) || '模拟考试',
       total: results.length, correct: S.tally.right,
       duration: Math.round((allElapsed(S) || 0) / 1000),
@@ -3118,6 +3122,7 @@ async function deferredSubmit(force) {
 /* 复盘自评：把记忆强度写进复习计划（先答后对）。每题只写一次，写完即锁定，避免重复计入记忆曲线 */
 async function rateReportItem(r, g, box) {
   if (!r || r.rated) return;
+  if (!r.chosen) { r.rated = true; return; }   // 未作答：不给它写记忆强度
   r.grade = g;
   if (box) box.querySelectorAll('.gbtn').forEach(b => { b.classList.toggle('on', +b.dataset.g === g); b.disabled = true; });
   const tip = document.getElementById('ra-grade-tip');
@@ -3145,6 +3150,8 @@ function flushReportGrades(useBeacon) {
   if (!R || !R.results) return;
   R.results.forEach(r => {
     if (r.rated) return;
+    // 未作答的题不写复习计划：跳过就是「这题我没打过」，不能按默认档位塞进记忆曲线。
+    if (!r.chosen) { r.rated = true; return; }
     r.rated = true;
     const body = { id: r.card.id, grade: r.grade || (r.right ? 4 : 1), choice: r.chosen || '',
                    timeout: (S.timeouts && S.timeouts[r.card.id]) ? 1 : 0, gid: S.gid || '' };
@@ -4218,11 +4225,16 @@ function analysisPage(rows, filter, pos, ctx) {
         <a class="qtool" href="#/detail?id=${c.id}">🔍 完整标注</a>
         <button class="qtool ra-push" data-qn="${c.id}" data-qid="${esc(c.qid || '')}">📤 推题</button>
       </div>
-      ${ctx.grade === false ? '' : `<div class="rp-grade" id="ra-grade">
+      ${ctx.grade === false ? '' : (!r.chosen && ctx.history !== true
+        ? `<div class="rp-grade" id="ra-grade">
+        <span>记忆强度</span>
+        <span class="g-tip">这题没作答，不计入复习计划；想练它就回到练习里重新抽一次</span>
+      </div>`
+        : `<div class="rp-grade" id="ra-grade">
         <span>记忆强度</span>
         ${GRADE_DEF.map((g, k) => `<button type="button" class="gbtn ${r.rated && r.grade === g.v ? 'on' : ''}" data-g="${g.v}" ${r.rated ? 'disabled' : ''}>${k + 1} ${g.n}</button>`).join('')}
         <span class="g-tip" id="ra-grade-tip">${r.rated ? '已写入复习计划' : `自评后写入复习计划（键盘 1/2/3/4）· 不自评则按「${r.right ? '一般' : '忘记'}」记录`}</span>
-      </div>`}
+      </div>`)}
       ${noteBox(c)}
       ${revealHtml(c)}
     </article>
@@ -4252,7 +4264,8 @@ function analysisPage(rows, filter, pos, ctx) {
   const gbox = document.getElementById('ra-grade');
   if (gbox) {
     gbox.querySelectorAll('.gbtn').forEach(b => b.onclick = () => rateReportItem(r, +b.dataset.g, gbox));
-    state.gradeCtx = r.rated ? null : (g => rateReportItem(r, g, gbox));
+    // 未作答的题没有自评按钮：键盘 1-4 也不该给它写分数
+    state.gradeCtx = (r.rated || !r.chosen) ? null : (g => rateReportItem(r, g, gbox));
   }
 }
 /* 答题和报告在 #app 就地渲染。链接指向当前 hash 时，直接走正常路由的离页清理与渲染。 */
@@ -5086,11 +5099,31 @@ async function loadExamHistory() {
   const box = document.getElementById('e-hist'); if (!box) return;
   const d = await API('/api/exam/history');
   if (!d.rows.length) { box.innerHTML = '<div class="empty" style="padding:24px">还没有模考记录</div>'; return; }
-  box.innerHTML = `<table><thead><tr><th>时间</th><th>试卷</th><th>题量</th><th>正确</th><th>得分</th><th>用时</th></tr></thead><tbody>
+  box.innerHTML = `<table><thead><tr><th>时间</th><th>试卷</th><th>题量</th><th>正确</th><th>得分</th><th>用时</th><th></th></tr></thead><tbody>
     ${d.rows.map(r => `<tr><td>${esc((r.ts || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(r.title)}</td>
       <td>${r.total}</td><td style="color:var(--ok)">${r.correct}</td>
       <td><b style="color:${r.score >= 60 ? 'var(--ok)' : 'var(--warn)'}">${r.score}</b></td>
-      <td>${Math.floor((r.duration || 0) / 60)}分${(r.duration || 0) % 60}秒</td></tr>`).join('')}</tbody></table>`;
+      <td>${Math.floor((r.duration || 0) / 60)}分${(r.duration || 0) % 60}秒</td>
+      <td>${VIEWAS ? '' : `<button type="button" class="rv-del ex-del" data-id="${r.id}" title="删除这场考试的作答记录（这些题不再留在复习里）">删除</button>`}</td></tr>`).join('')}</tbody></table>`;
+  box.querySelectorAll('.ex-del').forEach(b => b.onclick = async () => {
+    const id = +b.dataset.id;
+    if (!confirm('删除这条模考记录？\n\n· 这场考试的作答会一并从今日回溯里删掉\n· 这些题回到「未作答」，不会再出现在待复习里，以后还能当新题抽到\n\n删除后不可恢复，确定继续？')) return;
+    b.disabled = true;
+    try {
+      const r = await POST('/api/exam/delete', { id });
+      // 本地「近期已做过」也放掉这几道题，否则本机抽新题时仍会排除它们
+      const gone = new Set((r && r.qids) || []);
+      if (gone.size) {
+        try { localStorage.setItem('kg_seen', JSON.stringify(loadSeen().filter(q => !gone.has(String(q))))); } catch (e) { }
+        try { cloudSchedule(); } catch (e) { }
+      }
+      refreshSide();
+      loadExamHistory();
+    } catch (e) {
+      b.disabled = false;
+      alert('删除失败：' + (e.message || e));
+    }
+  });
 }
 function fmt(s) { const m = Math.floor(s / 60), r = s % 60; return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r; }
 
@@ -5255,7 +5288,8 @@ async function viewToday() {
         + '· 删除后本组不再出现在今日回溯，题数、正确率、答题用时也会从今日统计里一起扣掉\n'
         + (isReview
           ? '· 这是一组复习：这些题会重新回到待复习，记忆进度撤回到复习之前\n'
-          : '· 这些题回到「未作答」，以后会重新作为新题出现\n')
+          : '· 这些题回到「未作答」，以后会重新作为新题出现，不会再留在待复习里\n')
+        + (g.mode === 'exam' ? '· 这场考试在「模考记录」里的成绩会一起删掉\n' : '')
         + '\n删除后不可恢复，确定继续？';
       if (!confirm(tip)) return;
       delB.disabled = true;

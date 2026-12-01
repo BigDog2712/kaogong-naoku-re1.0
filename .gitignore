@@ -50,3 +50,6 @@ Thumbs.db
 
 # 离线健康快检结果（由 check_integrity.py 生成，不入库）
 kaogong-integrity.json
+
+# AI 解析快照（1.5 万题结构化解析，随包发布但不入库：数据只随本地题库与应用发布）
+ai-analysis.json.gz

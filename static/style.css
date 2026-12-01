@@ -1089,7 +1089,11 @@ html[data-theme="dark"] .answer-sheet .qtool,
 html[data-theme="dark"] .answer-sheet .grade button{background:#191b1e;color:#e7e9ec;border-color:#454a51}
 html[data-theme="dark"] .answer-sheet .btn.ghost:hover,
 html[data-theme="dark"] .answer-sheet .qtool:hover{background:#22252a;color:#d6e4ff;border-color:#7199d3}
-html[data-theme="dark"] .answer-sheet img[flag="tex"]{background:#101113;border-color:transparent;filter:brightness(1.16)}
+/* 行内公式图是「透明底 + 近黑字」的 webp（3.3 万张，全部单色，通道差 ≤1）：
+   暗色下铺深底会让数字和符号整片消失（资料分析、数量关系的分数/百分数最明显）。
+   这里反相成浅字，底保持透明，既不打白块也不丢笔画。 */
+html[data-theme="dark"] img[flag="tex"]{
+  background:transparent;border-color:transparent;filter:invert(1) brightness(.92)}
 html[data-theme="dark"] .answer-sheet .material img:not([flag="tex"]){background:#191b1e}
 
 /* ===== 框选划线 ===== */
@@ -1494,7 +1498,7 @@ tr.qrow:hover td{background:var(--surface-2)}
 html[data-theme="dark"] .tlive-mat-b img[flag="tex"],
 html[data-theme="dark"] .tlive-stem-body img[flag="tex"],
 html[data-theme="dark"] .tq-full .material img[flag="tex"]{
-  background:#101113;border-color:transparent;filter:brightness(1.16)}
+  background:transparent;border-color:transparent;filter:invert(1) brightness(.92)}
 
 /* 复习模式：解析直接展开，正确答案放在解析末尾并默认打码——先自评再核对 */
 .ans-open .reveal{margin:0 0 12px}
