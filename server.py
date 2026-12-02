@@ -528,6 +528,8 @@ def done_by_day(uid, since=None):
 # 组长计时器 practice_groups.total_ms 会把锁屏 / 挂机时间算进去（实测有一组 13.5 分钟的时间
 # 跨度记出了 49 分钟），所以它只作为回溯里的组内参考，不再参与统计。
 STUDY_RECALC_KEY = "study_recalc_v20261125"
+# 「没作答却进了复习」的一次性清理：2026-11-30 那份整卷留下的 121 道空题
+PURGE_UNTOUCHED_KEY = "purge_untouched_v20261202"
 
 
 def recalc_study_time(uid=None, dry=False):
@@ -646,6 +648,97 @@ def ensure_ai_analysis():
         print(f"[ai] 已从快照恢复结构化解析 {len(rows)} 条")
     except Exception as e:
         print("[ai] 解析快照导入失败:", e)
+
+
+def purge_untouched_progress(uid=None, dry=True):
+    """清掉「从没作答、却已经进了复习计划」的进度。
+
+    来源（2026-11-30 那份行政执法卷就是）：130 题只答了 3 题，交卷时每一题
+    都写了 graded_at；之后打开报告页，旧逻辑又按「忘记」把空着的 127 题一并写进
+    记忆曲线，于是它们带着 due=次日 出现在待复习里 —— 用户看到的就是
+    「复习里有一堆我根本没做过的题」。
+
+    判据四条全中才动，宁可少清不可误清：
+      1) srs 不是 new（本来就在复习池里）
+      2) practice_items 里没有任何 choice 非空的记录（从来没选过选项）
+      3) 没有任何 review 组的作答记录（没真的复习过它）
+      4) reviews 里没有 grade>=3（报告页主动自评过 = 用户看过题，保留）
+    只回滚「进度」和那笔自动补写的假评分；题目本身、作答组、学习时长都不动。
+    另外把 choice 为空那几行的 graded_at 置空，免得「今日已练习」把它们也算进去。
+    """
+    where = ["s.status<>'new'"]
+    args = []
+    if uid:
+        where.append("s.user_id=?")
+        args.append(uid)
+    where.append("""NOT EXISTS (SELECT 1 FROM practice_items i
+                             WHERE i.qid=s.qid AND i.uid=s.user_id
+                               AND IFNULL(i.choice,'')<>'')""")
+    where.append("""NOT EXISTS (SELECT 1 FROM practice_items i
+                             JOIN practice_groups gp ON gp.gid=i.gid
+                            WHERE i.qid=s.qid AND i.uid=s.user_id
+                              AND gp.mode='review')""")
+    where.append("""NOT EXISTS (SELECT 1 FROM reviews r
+                             WHERE r.qid=s.qid AND r.user_id=s.user_id
+                               AND IFNULL(r.grade,0)>=3)""")
+    rows = q_all("SELECT s.qid, s.user_id FROM srs s WHERE " + " AND ".join(where),
+                 tuple(args))
+    out = {"count": len(rows), "dry": 1 if dry else 0,
+           "qids": [r["qid"] for r in rows][:300],
+           "users": len({r["user_id"] for r in rows})}
+    if dry or not rows:
+        return out
+    with _LOCK:
+        for r in rows:
+            qid, u = r["qid"], r["user_id"]
+            db().execute("""UPDATE srs SET status='new', ease=2.5, interval=0,
+                                   repetitions=0, lapses=0, due=NULL, last_review=NULL,
+                                   correct=0, wrong=0, wb_status='active', wb_streak=0,
+                                   last_choice=NULL
+                              WHERE qid=? AND user_id=?""", (qid, u))
+            # 只删「批量补写」的那笔：grade<=1，且不属于复习组
+            db().execute("""DELETE FROM reviews
+                             WHERE qid=? AND user_id=? AND IFNULL(grade,0)<=1
+                               AND (IFNULL(gid,'')='' OR gid IN
+                                    (SELECT gid FROM practice_groups WHERE mode='exam'))""",
+                         (qid, u))
+            db().execute("""UPDATE practice_items SET graded_at=NULL
+                             WHERE qid=? AND uid=? AND IFNULL(choice,'')=''""", (qid, u))
+        # 「近期已做过」清单也要摘掉：这些题从没做过却被记进了排除清单，
+        # 只把 srs 回滚成 new 的话它们还是抽不到，用户看到的就是「删了还是见不到题」。
+        by_user = {}
+        for r in rows:
+            by_user.setdefault(r["user_id"], []).append(str(r["qid"]))
+        for u, qs in by_user.items():
+            try:
+                raw = get_user_setting(u, "prefs")
+                if not raw:
+                    continue
+                pf = json.loads(raw) or {}
+                seen = [str(x) for x in (pf.get("seen") or [])]
+                keep = [x for x in seen if x not in set(qs)]
+                if len(keep) != len(seen):
+                    pf["seen"] = keep
+                    set_user_setting(u, "prefs", json.dumps(pf, ensure_ascii=False))
+            except Exception as e:
+                print("[review] 清理已做清单失败:", e)
+        db().commit()
+    return out
+
+
+def ensure_purge_untouched():
+    """发版后自动清一次「没作答却进了复习」的进度（只跑一次，标记写进 settings）。
+
+    写在这里而不是手动跑：用户发现这件事时人已经在复习页里了，
+    等服务起来就自动干净，不用再教他点哪个按钮。
+    """
+    if get_setting(PURGE_UNTOUCHED_KEY) == "1":
+        return
+    res = purge_untouched_progress(uid=None, dry=False)
+    set_setting(PURGE_UNTOUCHED_KEY, "1")
+    db().commit()
+    print(f"[review] 已把 {res['count']} 道「没作答却进了复习」的题退回未作答"
+          f"（涉及 {res['users']} 个账号）")
 
 
 def ensure_study_time_recalc():
@@ -1691,10 +1784,7 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("新增：模考记录可删除，删除整卷作答时这场考试的成绩一并消失；\n"
-                     "修复：AI解析卡片丢失的问题已恢复；\n"
-                     "修复：暗色模式下公式图里的数字与符号显示为黑色、看不清；\n"
-                     "修复：整卷作答里没作答的题不再计入正确率，也不会进入复习计划。\n"
+APP_RELEASE_NOTES = ("修复：整卷或模考里没作答的题不再进入复习计划，此前已经混进复习的题会自动清出。\n"
                      "刷新页面即可生效。")
 
 
@@ -2682,6 +2772,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/admin/account/update": self.api_admin_account_update,
             "/api/admin/account/delete": self.api_admin_account_delete,
             "/api/admin/recalc-study": self.api_admin_recalc_study,
+            "/api/admin/purge-untouched": self.api_admin_purge_untouched,
             "/api/admin/paper/import": self.api_admin_paper_import,
             "/api/admin/paper/lock": self.api_admin_paper_lock,
             "/api/qbanks/meta": self.api_qbanks_meta,
@@ -4350,6 +4441,13 @@ class Handler(BaseHTTPRequestHandler):
         return {"questions": len(qids), "undo_grades": undo_n,
                 "study_ms": group_ms, "qids": qids}
 
+    def api_admin_purge_untouched(self, p):
+        """管理员：把「没作答却进了复习」的题从复习计划里退回未作答。dry=1 只预览。"""
+        need_admin(p.get("token"))
+        dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
+        res = purge_untouched_progress(uid=str(p.get("uid") or "").strip() or None, dry=dry)
+        return self._send(200, res)
+
     def api_exam_delete(self, p):
         """删一条模考记录。带了 gid 就连那场考试的作答组一起删（题退回未作答）。"""
         uid = need_uid(p.get("token"))
@@ -4500,6 +4598,14 @@ class Handler(BaseHTTPRequestHandler):
         eqid = resolve_qid(qid_int)
         if not eqid:
             return self._send(404, {"error": "no such question"})
+        # 服务端兜底：先答后对（整卷/模考/混合）的组里，没选选项的题一律不写记忆曲线。
+        # 光靠前端跳过不够 —— 浏览器可能还缓存着旧 app.js，打开旧的报告页就会把
+        # 空着的题按「忘记」全部补写进来，这正是「复习里一堆没做过的题」的来源。
+        if not choice and gid:
+            gp0 = q_one("SELECT mode, IFNULL(answer_mode,'') am FROM practice_groups"
+                        " WHERE gid=? AND uid=?", (gid, uid))
+            if gp0 and gp0["am"] == "deferred":
+                return self._send(200, {"ok": True, "skipped": "unanswered", "eqid": eqid})
         st = q_one("SELECT * FROM srs WHERE qid=? AND user_id=?", (eqid, uid))
         if not st:   # 按需生成：极端情况下（旧缓存页面、外部写入）也能正常评分
             ensure_srs_rows(uid, [eqid])
@@ -6131,6 +6237,10 @@ def main():
             ensure_study_time_recalc()   # 只跑一次：按「逐题作答 + 看解析」重建历史学习时长
         except Exception as e:
             print(f"[WARN] 学习时长重算失败（不影响启动）: {e}")
+        try:
+            ensure_purge_untouched()     # 只跑一次：把「没作答却进了复习」的题退回未作答
+        except Exception as e:
+            print(f"[WARN] 复习池清理失败（不影响启动）: {e}")
         q_one("SELECT COUNT(*) n FROM qdb.questions")   # 兜底：ATTACH 缺文件会静默建空库
         _warm()      # 预热题库 → OS 页缓存（新账号播种、出题查询首次都更快）
         load_qbanks()   # 导入题库元数据（没有 qbanks.json 就当作没有导入题库）
