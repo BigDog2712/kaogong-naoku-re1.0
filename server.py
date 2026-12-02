@@ -1276,12 +1276,15 @@ def ignored_filter(uid, alias="q"):
 
 
 def paper_lock_filter(alias="q"):
-    """锁定试卷的题目不参与日常抽新题；整卷作答接口不使用此条件。"""
+    """锁定试卷的题目不参与日常抽新题；整卷作答接口不使用此条件。
+
+    paper_locks 保存在持久化用户库（main），避免更新/重建只读题库 qdb 时丢失设置。
+    """
     col = (alias + ".") if alias else ""
     return (f" AND {col}qid NOT IN (SELECT i.qid FROM qdb.paper_items i "
-            "JOIN qdb.paper_locks l ON l.paper_id=i.paper_id WHERE l.locked=1) "
+            "JOIN paper_locks l ON l.paper_id=i.paper_id WHERE l.locked=1) "
             f"AND {col}qid NOT IN (SELECT ql.qid FROM qdb.questions ql "
-            "JOIN qdb.paper_locks l ON l.paper_id=ql.paper WHERE l.locked=1)")
+            "JOIN paper_locks l ON l.paper_id=ql.paper WHERE l.locked=1)")
 
 
 def bank_ids_of(bank):
@@ -1495,6 +1498,8 @@ def ensure_tables():
         key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS user_settings(
         uid TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(uid,key));
+    CREATE TABLE IF NOT EXISTS paper_locks(
+        paper_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0, updated TEXT);
     CREATE TABLE IF NOT EXISTS exam_history(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT, total INT, correct INT, score REAL, duration INT, ts TEXT);
@@ -1672,6 +1677,13 @@ def ensure_tables():
         db().commit()
     except Exception:
         pass
+    # 兼容旧版本：锁定状态曾写在随题库重建的 qdb 中，首次升级时迁入持久化用户库。
+    try:
+        db().execute("INSERT OR IGNORE INTO paper_locks(paper_id,locked,updated) "
+                     "SELECT paper_id,locked,updated FROM qdb.paper_locks WHERE locked=1")
+        db().commit()
+    except Exception:
+        pass
     # ---------- 题库管理：改名/简介（全局）、忽略题目（按账号）、导入题库（全局） ----------
     # qbank_meta 只存显示层覆盖：qbanks.json 是构建产物，重跑 build_qbanks.py 会覆盖它，
     # 所以「题库叫什么、页面写什么」必须落库，不能回写源文件。
@@ -1784,7 +1796,9 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("修复：整卷或模考里没作答的题不再进入复习计划，此前已经混进复习的题会自动清出。\n"
+APP_RELEASE_NOTES = ("新增：到期复习可选择完整复习、按时长复习或按今日目标复习；\n"
+                     "优化：锁定试卷设置在题库更新后继续保留，且不进入日常练习；\n"
+                     "修复：总览卡片边框与其他卡片统一，并可设置文字阴影。\n"
                      "刷新页面即可生效。")
 
 
@@ -1941,7 +1955,7 @@ def workspace_preferences(uid, day):
         saved = {}
     prefs = {**{"signature": "", "signature_image": "", "background": "", "mode": "new",
                 "card_ratio": "16:9", "card_fields": ["today", "history"],
-                "card_mask": WORKSPACE_MASK_DEFAULT}, **saved}
+                "card_mask": WORKSPACE_MASK_DEFAULT, "card_text_shadow": "off"}, **saved}
     fields = [x for x in (prefs.get("card_fields") or []) if x in WORKSPACE_FIELDS]
     mask = prefs.get("card_mask")
     if type(mask) is not int or not 0 <= mask <= 100:
@@ -1951,6 +1965,7 @@ def workspace_preferences(uid, day):
         else "16:9",
         "card_fields": fields or ["today", "history"],
         "card_mask": mask,
+        "card_text_shadow": prefs.get("card_text_shadow") if prefs.get("card_text_shadow") in ("off", "soft", "strong") else "off",
         "day": day, "minutes": prefs.get("minutes") if prefs.get("day") == day else None,
     }
 
@@ -2543,19 +2558,20 @@ class Handler(BaseHTTPRequestHandler):
                 and any(t in ctype for t in self._GZ_TYPES)):
             if gz_key:
                 hit = self._GZ_CACHE.get(gz_key)
-                if hit and hit[0] == gz_key[1]:
-                    body = hit[1]
+                if hit:
+                    body = hit
                 else:
                     body = gzip.compress(body, 6)
                     if len(self._GZ_CACHE) > 64:
                         self._GZ_CACHE.clear()
-                    self._GZ_CACHE[gz_key] = (gz_key[1], body)
+                    self._GZ_CACHE[gz_key] = body
             else:
                 body = gzip.compress(body, 6)
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         # 跨域：云端服务器常与本机应用不同源（不同主机/端口），需放行 CORS
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -2593,18 +2609,15 @@ class Handler(BaseHTTPRequestHandler):
         stream.close()
 
     def _file(self, path, cache=True, max_age=86400, revalidate=False):
-        """发送磁盘文件；静态资源/图片默认长缓存(强缓存+ETag+304)，
-        避免资料分析材料展开时几十张公式图反复向服务端拉取导致卡顿。
-        revalidate=True → 只发 `no-cache`（仍带 ETag，未变更返回 304），
-        用于 index.html / app.js / style.css，保证改版后浏览器立即拿到新文件。"""
+        """发送磁盘文件；先处理条件缓存，再读取内容，避免 304 仍触盘读文件。
+        图片等二进制资源直接流式发送，降低多图并发时的内存峰值。"""
         try:
             st = os.stat(path)
-        except Exception:
+        except OSError:
             return self._send(404, {"error": "not found"})
-        with open(path, "rb") as f:
-            data = f.read()
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        if ctype.startswith("text/"):
+        is_text = ctype.startswith("text/")
+        if is_text:
             ctype += "; charset=utf-8"
         extra = {}
         if cache:
@@ -2623,9 +2636,41 @@ class Handler(BaseHTTPRequestHandler):
                         its = its.replace(tzinfo=datetime.timezone.utc)
                     if st.st_mtime <= its.timestamp() + 1:
                         return self._send(304, b"", extra=extra)
-                except Exception:
+                except (TypeError, ValueError, OverflowError):
                     pass
-        self._send(200, data, ctype, extra=extra, gz_key=(path, int(st.st_mtime)))
+
+        # JSON/HTML/JS/CSS 需要 gzip；其它资源（尤其大量题图）不必整体载入内存。
+        if is_text:
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self._send(404, {"error": "not found"})
+            return self._send(200, data, ctype, extra=extra, gz_key=(path, st.st_size, int(st.st_mtime)))
+
+        try:
+            stream = open(path, "rb")
+        except OSError:
+            return self._send(404, {"error": "not found"})
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if not extra or "Cache-Control" not in extra:
+            self.send_header("Cache-Control", "no-store")
+        for key, value in extra.items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            if self.command != "HEAD":
+                shutil.copyfileobj(stream, self.wfile, 1024 * 1024)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        finally:
+            stream.close()
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -3876,14 +3921,14 @@ class Handler(BaseHTTPRequestHandler):
             # 整卷清单：可按国考 / 省考过滤，也可按卷名搜关键字（前端选年份用）
             need_uid(g("token"))
             rows = exam_paper_list(g("type") or "", g("q") or "", _int(g("limit"), 1000))
-            locked = {str(r["paper_id"]): 1 for r in q_all("SELECT paper_id FROM qdb.paper_locks WHERE locked=1")}
+            locked = {str(r["paper_id"]): 1 for r in q_all("SELECT paper_id FROM paper_locks WHERE locked=1")}
             for row in rows:
                 row["locked"] = bool(locked.get(str(row["id"])))
             return self._send(200, {"rows": rows, "count": len(rows)})
 
         if path == "/api/papers/locks":
             need_uid(g("token"))
-            rows = q_all("SELECT paper_id FROM qdb.paper_locks WHERE locked=1")
+            rows = q_all("SELECT paper_id FROM paper_locks WHERE locked=1")
             return self._send(200, {"locked": [str(r["paper_id"]) for r in rows]})
 
         if path == "/api/qbanks":
@@ -5352,10 +5397,10 @@ class Handler(BaseHTTPRequestHandler):
         with _LOCK:
             for paper in selected:
                 if locked:
-                    db().execute("INSERT OR REPLACE INTO qdb.paper_locks(paper_id,locked,updated) VALUES(?,1,?)",
+                    db().execute("INSERT OR REPLACE INTO paper_locks(paper_id,locked,updated) VALUES(?,1,?)",
                                  (paper, now()))
                 else:
-                    db().execute("DELETE FROM qdb.paper_locks WHERE paper_id=?", (paper,))
+                    db().execute("DELETE FROM paper_locks WHERE paper_id=?", (paper,))
             db().commit()
         return self._send(200, {"ok": True, "locked": locked, "count": len(selected)})
 
@@ -5577,6 +5622,11 @@ class Handler(BaseHTTPRequestHandler):
                 if type(mask) is not int or not 0 <= mask <= 100:
                     raise ValueError("卡片蒙版须为 0 至 100 的整数（百分比）")
                 changes["card_mask"] = mask
+            if "card_text_shadow" in p:
+                shadow = p["card_text_shadow"]
+                if shadow not in ("off", "soft", "strong"):
+                    raise ValueError("请选择有效的文字阴影样式")
+                changes["card_text_shadow"] = shadow
             if "minutes" in p:
                 minutes = p["minutes"]
                 if p.get("day") != day:

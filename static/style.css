@@ -2055,7 +2055,7 @@ html[data-theme="dark"] {
 .folio-study {
   --study-tint:var(--palette-hero,#182820);
   display:grid;gap:8px;min-width:0;padding:12px clamp(14px,2.5vw,24px) 15px;
-  border:1px solid var(--glass-rail-edge);border-radius:14px;color:var(--folio-rail-ink);
+  border:1px solid var(--glass-edge);border-radius:14px;color:var(--folio-rail-ink);
   background:var(--study-tint) url("study-desk.webp") center 65% / cover;
   position:relative;isolation:isolate;overflow:hidden;
 }
@@ -2064,6 +2064,10 @@ html[data-theme="dark"] {
   background:linear-gradient(110deg,var(--study-tint) 15%,color-mix(in srgb,var(--study-tint) 82%,transparent));
   opacity:var(--folio-mask,.78);
 }
+/* 总览大卡片与周围玻璃卡片共用边缘规则，避免深色自定义主题下出现黑色硬描边。 */
+.folio-study {border-color:var(--glass-edge)}
+.folio-study[data-text-shadow="soft"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) {text-shadow:0 1px 3px #0008}
+.folio-study[data-text-shadow="strong"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) {text-shadow:0 1px 2px #000b,0 0 7px #0008}
 .folio-study-head {display:flex;align-items:center;justify-content:space-between;gap:0 12px;flex-wrap:wrap}
 .folio-study-date {margin:0;color:var(--folio-rail-muted);font-size:1.02rem;font-weight:650;overflow-wrap:anywhere}
 .folio-study-links,.folio-study-actions {display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}

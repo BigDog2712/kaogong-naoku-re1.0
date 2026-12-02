@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261202b';
+const APP_VER = 're1.2.0-preview.20261202c';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -298,7 +298,7 @@ function saveSession() {
       gid: S.gid || '', rev: S.rev || {},
       // 模拟考试的截止时间要跟着快照走：刷新 / 切后台回来，倒计时还是原来那条命
       examMeta: S.examMeta || null, examDeadline: S.examDeadline || 0,
-      reviewDurationMs: S.reviewDurationMs || 0, reviewCount: S.reviewCount || 0, reviewPoolDone: !!S.reviewPoolDone, reviewEnded: !!S.reviewEnded,
+      reviewDurationMs: S.reviewDurationMs || 0, reviewTarget: S.reviewTarget || 0, reviewCount: S.reviewCount || 0, reviewPoolDone: !!S.reviewPoolDone, reviewEnded: !!S.reviewEnded,
       reviewCounted: Array.from(S.reviewCounted || []),
       kind: 'study', savedAt: Date.now(), cAcc: allElapsed(S), qAcc: qElapsed(S), qQid: S.qQid || null,
       qTimes: S.qTimes || {},
@@ -348,7 +348,7 @@ function resumeSession() {
     gid: o.gid || '',
     examMeta: o.examMeta || null,
     examDeadline: +o.examDeadline || 0,
-    reviewDurationMs: +o.reviewDurationMs || 0, reviewCount: +o.reviewCount || 0,
+    reviewDurationMs: +o.reviewDurationMs || 0, reviewTarget: Math.max(0, Math.floor(+o.reviewTarget || 0)), reviewCount: +o.reviewCount || 0,
     reviewPoolDone: !!o.reviewPoolDone, reviewEnded: !!o.reviewEnded,
     reviewCounted: new Set(o.reviewCounted || []),
   };
@@ -713,6 +713,7 @@ function renderWorkspaceHero(hero, stats, prefs) {
   hero.style.setProperty('--folio-mask', String(mask / 100));
   hero.classList.toggle('has-cover', Boolean(source));
   hero.classList.toggle('is-sheer', mask < 55);
+  hero.dataset.textShadow = ['off', 'soft', 'strong'].includes(prefs?.card_text_shadow) ? prefs.card_text_shadow : 'off';
 }
 
 function heroMask(prefs) {
@@ -817,7 +818,10 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
       <label class="fld">${signature ? '签名图标' : '总览卡片背景'}<input type="file" accept="image/png,image/jpeg,image/webp"></label>
       ${signature ? '' : `<label class="fld workspace-mask-fld">卡片蒙版<output data-mask-out for="wk-mask"></output>
         <input type="range" id="wk-mask" name="mask" min="0" max="100" step="2">
-        <small>数值越大，背景图越淡、字越清楚；0 为图片原样，100 为纯纸色。</small></label>`}
+        <small>数值越大，背景图越淡、字越清楚；0 为图片原样，100 为纯纸色。</small></label>
+      <label class="fld workspace-shadow-fld">文字阴影
+        <select name="text_shadow"><option value="off">关闭</option><option value="soft">柔和</option><option value="strong">清晰</option></select>
+        <small>在背景和文字颜色接近时增强文字辨识度。</small></label>`}
       <button type="button" class="btn ghost" data-reset>${signature ? '移除图标' : '恢复默认背景'}</button>
     </div>
     <p class="sub" role="status"></p><button class="btn ok" type="submit">保存</button>
@@ -842,6 +846,8 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
   renderImage(prefs[key]);
   const veil = form.querySelector('.workspace-cover-veil');
   const maskInput = form.elements.mask;
+  const shadowSelect = form.elements.text_shadow;
+  if (shadowSelect) shadowSelect.value = ['off', 'soft', 'strong'].includes(prefs.card_text_shadow) ? prefs.card_text_shadow : 'off';
   const maskOut = form.querySelector('[data-mask-out]');
   const syncMask = () => {
     const value = Number(maskInput.value);
@@ -919,6 +925,7 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
       }
       updates.card_ratio = nextRatio;
       updates.card_mask = Number(form.elements.mask.value);
+      updates.card_text_shadow = shadowSelect.value;
     }
     if (imageChange !== undefined) updates[key] = imageChange;
     const controls = [...form.elements].filter(control => !control.disabled);
@@ -1116,20 +1123,34 @@ function viewReviewSetup() {
     ${workspaceHead('开始复习', '按每日复习目标持续处理到期题，达标后仍可继续。', '#/', '总览')}
     <section class="card review-start-card">
       <h2>复习方式</h2>
-      <p class="sub">完整复习会持续加载今天到期的题，直到全部处理完；每日复习目标只用来衡量进度，完成目标后仍可继续复习。按时长复习会在时间结束时停止，并显示已复习题数；未完成的题仍保留在复习计划中。</p>
+      <p class="sub">完整复习会持续加载今天到期的题，直到全部处理完。按时长复习会在时间结束时停止；按今日目标复习会处理每日目标尚未完成的题量。两种方式结束时，未处理的到期题仍保留在复习计划中。</p>
       <div class="review-start-actions">
         <button class="btn ok" id="review-full-start">完整复习到期题 ${uiIcon('arrow')}</button>
         <label class="fld review-duration-field">按时长复习
           <select id="review-duration"><option value="30">30 分钟</option><option value="45">45 分钟</option><option value="60" selected>60 分钟</option><option value="90">90 分钟</option><option value="120">120 分钟</option></select>
         </label>
         <button class="btn" id="review-timed-start">开始计时复习 ${uiIcon('arrow')}</button>
+        <button class="btn" id="review-target-start">按今日目标复习 ${uiIcon('arrow')}</button>
       </div>
       <p class="sub" id="review-plan-note">每日复习目标与四档间隔可在设置页调整。</p>
+      <p class="sub">「按今日目标」仅处理每日目标尚未完成的数量；如今日已达标，请选完整复习继续处理。</p>
     </section>
   </div>`;
-  const begin = minutes => startSession({ mode: 'review', size: 500, reviewMinutes: minutes || 0 });
-  document.getElementById('review-full-start').onclick = () => begin(0);
-  document.getElementById('review-timed-start').onclick = () => begin(+document.getElementById('review-duration').value || 60);
+  const begin = options => startSession(Object.assign({ mode: 'review', size: 500 }, options || {}));
+  document.getElementById('review-full-start').onclick = () => begin();
+  document.getElementById('review-timed-start').onclick = () => begin({ reviewMinutes: +document.getElementById('review-duration').value || 60 });
+  document.getElementById('review-target-start').onclick = async () => {
+    try {
+      const plan = await API('/api/review/plan');
+      REVIEW_PREFS = plan.review_settings || REVIEW_PREFS;
+      const dailyTarget = Math.max(0, Number(REVIEW_PREFS.daily_limit) || 0);
+      const completed = Math.max(0, Number(plan.completed_today) || 0);
+      const target = Math.max(0, dailyTarget - completed);
+      if (!dailyTarget) { toast('每日复习目标为 0，请先到设置页调整目标'); return; }
+      if (!target) { toast('今日复习目标已完成；可选择完整复习继续处理到期题'); return; }
+      begin({ reviewTarget: target });
+    } catch (error) { toast('读取每日复习目标失败：' + (error.message || error)); }
+  };
   API('/api/review/plan').then(plan => {
     const note = document.getElementById('review-plan-note');
     if (!note) return;
@@ -1409,6 +1430,7 @@ async function startSession(cfg) {
     examMeta,
     examDeadline: examMeta ? Date.now() + Math.max(5, +examMeta.minutes || 120) * 60000 : 0,
     reviewDurationMs: cfg.mode === 'review' && cfg.reviewMinutes ? Math.max(1, +cfg.reviewMinutes) * 60000 : 0,
+    reviewTarget: cfg.mode === 'review' ? Math.max(0, Math.floor(+cfg.reviewTarget || 0)) : 0,
     reviewCount: 0, reviewPoolDone: false, reviewEnded: false,
     reviewCounted: new Set(),
   };
@@ -1454,11 +1476,11 @@ function renderCard() {
   const isExam = S.mode === 'exam';
   const ppLabel = isExam ? `模拟考试 · ${esc((S.examMeta || {}).title || '')}` : (MODE_LABEL[S.mode] || '练习');
   const ppTxt = isRev(S)
-    ? (S.reviewDurationMs ? `<span id="pp-stat">已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b> 题</span>` : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; <span id="pp-stat">已评 <b>${revN}</b> / ${S.queue.length}</span>`)
+    ? (S.reviewDurationMs || S.reviewTarget ? `<span id="pp-stat">已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b>${S.reviewTarget ? ` / ${S.reviewTarget}` : ''} 题</span>` : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; <span id="pp-stat">已评 <b>${revN}</b> / ${S.queue.length}</span>`)
     : `第 ${S.idx + 1} / ${S.queue.length} 题 &nbsp;·&nbsp; ${ppLabel} &nbsp;·&nbsp; <span id="pp-stat">${ppStat}</span>`;
   app.innerHTML = `
-  <div class="progress session-progress${isRev(S) ? ' rev-progress' : ''}${S.reviewDurationMs ? ' timed-review' : ''}"><div class="pp-main"><span id="pp-txt">${ppTxt}</span>
-    ${S.reviewDurationMs ? '' : `<div class="pbar"><i id="pp-bar" style="width:${doneN / S.queue.length * 100}%"></i></div>`}</div>
+  <div class="progress session-progress${isRev(S) ? ' rev-progress' : ''}${S.reviewDurationMs || S.reviewTarget ? ' timed-review' : ''}"><div class="pp-main"><span id="pp-txt">${ppTxt}</span>
+    ${S.reviewDurationMs || S.reviewTarget ? '' : `<div class="pbar"><i id="pp-bar" style="width:${doneN / S.queue.length * 100}%"></i></div>`}</div>
     <div class="pp-side">
       ${isRev(S) ? `<div class="rev-nav">
         <button class="pp-home" id="rev-prev" type="button" title="上一题（←）：回到做过的题，可改掌握程度" ${S.idx === 0 ? 'disabled' : ''}>←<span class="pp-lbl"> 上一题</span></button>
@@ -1633,6 +1655,19 @@ async function finishTimedReview(S, poolDone) {
     <div class="row"><a class="btn ok" href="#/review">继续复习</a><a class="btn ghost" href="#/">返回总览</a></div></div>`;
   clockPause(S); stopClock();
   if (poolDone) clearSession(); else saveSession();
+}
+async function finishTargetReview(S) {
+  if (!S || state.session !== S || S.reviewEnded) return;
+  if (S._grading || S._revPicking) { setTimeout(() => finishTargetReview(S), 250); return; }
+  S.reviewEnded = true;
+  stopReviewCountdown();
+  await revSettleCurrent();
+  await endPractice(S);
+  app.innerHTML = `<div class="empty" id="session-done"><div class="big">✓</div>
+    <h2>本轮目标复习完成</h2><p>已完成 ${Math.max(0, +S.reviewCount || 0)} 题，达到本次设定的复习目标。剩余到期题仍保留在复习计划中。</p>
+    <div class="row"><a class="btn ok" href="#/review">继续复习</a><a class="btn ghost" href="#/">返回总览</a></div></div>`;
+  clockPause(S); stopClock();
+  clearSession();
 }
 
 /* 复习跳回一道已展开解析的题：本地没有完整卡片（刷新过 / 快照里不存解析）就补取一次再渲染。
@@ -3421,8 +3456,8 @@ function revSheetHtml() {
     const t = g ? '已记「' + gradeLabel(g) + '」' : (r.rev ? '已看解析，未评档' : '未评档');
     return `<button type="button" class="${cls.join(' ')}" data-rev-i="${i}" title="第 ${i + 1} 题 · ${t}">${i + 1}</button>`;
   }).join('');
-  return `<div class="sheet-card rev-sheet rev-deck${S.reviewDurationMs ? ' timed-review-deck' : ''}" id="rev-deck">
-    <div class="rev-deck-head"><b>${S.reviewDurationMs ? '复习进度' : '答题卡'}</b><span class="sub rev-sheet-count">${S.reviewDurationMs ? `已复习 ${Math.max(0, +S.reviewCount || 0)} 题` : `已评 ${revN} / ${n}`}</span></div>
+  return `<div class="sheet-card rev-sheet rev-deck${S.reviewDurationMs || S.reviewTarget ? ' timed-review-deck' : ''}" id="rev-deck">
+    <div class="rev-deck-head"><b>${S.reviewDurationMs || S.reviewTarget ? '复习进度' : '答题卡'}</b><span class="sub rev-sheet-count">${S.reviewDurationMs || S.reviewTarget ? `已复习 ${Math.max(0, +S.reviewCount || 0)}${S.reviewTarget ? ` / ${S.reviewTarget}` : ''} 题` : `已评 ${revN} / ${n}`}</span></div>
     <div class="exam-nav rev-deck-nav">${dots}</div>
   </div>`;
 }
@@ -3449,9 +3484,11 @@ function syncRevSheet() {
     b.title = `第 ${i + 1} 题 · ${g ? '已记「' + gradeLabel(g) + '」' : (r.rev ? '已看解析，未评档' : '未评档')}`;
   });
   const cnt = box.querySelector('.rev-sheet-count');
-  if (cnt) cnt.textContent = `已评 ${revN} / ${S.queue.length}`;
+  if (cnt) cnt.textContent = S.reviewDurationMs || S.reviewTarget
+    ? `已复习 ${Math.max(0, +S.reviewCount || 0)}${S.reviewTarget ? ` / ${S.reviewTarget}` : ''} 题`
+    : `已评 ${revN} / ${S.queue.length}`;
   const stat = document.getElementById('pp-stat');
-  if (stat && S.reviewDurationMs) stat.innerHTML = `已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b> 题`;
+  if (stat && (S.reviewDurationMs || S.reviewTarget)) stat.innerHTML = `已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b>${S.reviewTarget ? ` / ${S.reviewTarget}` : ''} 题`;
 }
 
 /* 复习：跳到指定题号（答题卡点号用）。走与「下一题」同一套结算规则。 */
@@ -3535,7 +3572,9 @@ function syncRevProgress() {
   const n = S.queue.length || 1;
   const revN = S.queue.filter(x => { const r = (S.rev || {})[x.id]; return r && r.g; }).length;
   const st = document.getElementById('pp-stat');
-  if (st) st.innerHTML = `已评 <b>${revN}</b> / ${S.queue.length}`;
+  if (st) st.innerHTML = S.reviewDurationMs || S.reviewTarget
+    ? `已复习 <b>${Math.max(0, +S.reviewCount || 0)}</b>${S.reviewTarget ? ` / ${S.reviewTarget}` : ''} 题`
+    : `已评 <b>${revN}</b> / ${S.queue.length}`;
   const bar = document.getElementById('pp-bar');
   if (bar) bar.style.width = (revN / n * 100).toFixed(2) + '%';
   syncRevSheet();                       // 答题卡上的题号颜色 / 已评计数跟着更新
@@ -3602,6 +3641,10 @@ async function doGrade(g, opt) {
     if (!opt.quiet) toast((first ? '✓ 已记「' : '↻ 已改「') + gradeLabel(g) + '」');
     saveSession();
     syncRevGrade();
+    if (first && S.reviewTarget && S.reviewCount >= S.reviewTarget) {
+      await finishTargetReview(S);
+      return;
+    }
     // 首次评分 → 自动进入下一题（用户要求的流程：选项 → 掌握程度 → 自动跳）。
     // 改评（跳回来换档位）留在本题，让用户看清高亮变了再自己走，免得连点两下跳两题。
     if (first || opt.advance) { nextCard(); return; }
@@ -4326,7 +4369,7 @@ async function finishSession() {
   const revGraded = revMode ? S.queue.filter(x => ((S.rev || {})[x.id] || {}).g).length : 0;
   const acc = total ? Math.round(right / total * 100) : 0;
   const doneLine = revMode
-    ? (S.reviewDurationMs ? `已复习 ${Math.max(0, +S.reviewCount || 0)} 题（已评分）` : `本轮复习 ${total} 题 · 已评掌握程度 ${revGraded} 题${revGraded < total ? ` · 还有 ${total - revGraded} 题没评（会留在复习计划里）` : ' · 全部评完 👍'}`)
+    ? (S.reviewDurationMs || S.reviewTarget ? `已复习 ${Math.max(0, +S.reviewCount || 0)} 题（已评分）` : `本轮复习 ${total} 题 · 已评掌握程度 ${revGraded} 题${revGraded < total ? ` · 还有 ${total - revGraded} 题没评（会留在复习计划里）` : ' · 全部评完 👍'}`)
     : `本轮练习 ${total} 题 · 对 ${right} · 错 ${wrong}`;
   let timing = '';
   if (S.limitOn && S.times && S.times.length) {
