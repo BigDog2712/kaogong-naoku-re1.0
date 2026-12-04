@@ -726,6 +726,66 @@ def purge_untouched_progress(uid=None, dry=True):
     return out
 
 
+def recalc_hard_intervals(uid=None, dry=True):
+    """把「上一次评分是困难」的进度按修正后的曲线重算（旧系数 1.2 把困难推得比一般远）。
+
+    只动 srs 的 interval / due，不改 reviews 历史日志，也不碰其它档位：
+      · 判据：该题最近一次评分是 grade=3，且按新曲线算出的天数比现存天数短；
+      · 回放：用评分前的 repetitions / ease 重算，等价于「当时就用新系数评分」；
+      · 到期日：评分日 + 新间隔（不按今天顺延），已过期就让它自然进入待复习。
+    dry=True 只出清单不写库。
+    """
+    rows = q_all("""SELECT s.user_id uid, s.qid qid, s.interval iv, s.repetitions reps,
+                           s.ease ease, s.lapses lapses, s.due due,
+                           r.ts ts, r.interval_before ib, r.grade g
+                      FROM srs s
+                      JOIN (SELECT qid, user_id, MAX(ts) mts FROM reviews GROUP BY qid, user_id) mx
+                        ON mx.qid = s.qid AND mx.user_id = s.user_id
+                      JOIN reviews r ON r.qid = s.qid AND r.user_id = s.user_id AND r.ts = mx.mts
+                     WHERE s.status <> 'new'""" + (" AND s.user_id = ?" if uid else ""),
+                (uid,) if uid else ())
+    cfg_cache = {}
+    items = []
+    today_s = today()
+    for r in rows:
+        if int(r["g"] or 0) != 3:
+            continue
+        u = r["uid"]
+        if u not in cfg_cache:
+            cfg_cache[u] = (get_user_setting(u, "review_pacing", "std") or "std",
+                            review_preferences(u)["intervals"])
+        pacing, intervals = cfg_cache[u]
+        # reviews.ease 存的是评分后的 ease；困难档会让 ease 掉 0.14，回放前加回去
+        pre_ease = float(r["ease"] or 2.5) + 0.14
+        pre = {"status": "review", "interval": int(r["ib"] or 0),
+               "repetitions": max(0, int(r["reps"] or 1) - 1),
+               "ease": pre_ease, "lapses": int(r["lapses"] or 0)}
+        new_iv = int(sm2.grade_state(pre, 3, pacing, intervals)["interval"])
+        old_iv = int(r["iv"] or 0)
+        if new_iv >= old_iv:
+            continue
+        base = str(r["ts"] or "")[:10]
+        try:
+            new_due = (datetime.date.fromisoformat(base)
+                       + datetime.timedelta(days=max(1, new_iv))).isoformat()
+        except ValueError:
+            new_due = sm2.add_days(max(1, new_iv))
+        items.append({"uid": u, "qid": r["qid"], "old": old_iv, "new": new_iv,
+                      "old_due": r["due"], "new_due": new_due,
+                      "graded": r["ts"], "overdue": new_due <= today_s})
+    items.sort(key=lambda x: -(x["old"] - x["new"]))
+    if not dry and items:
+        with _LOCK:
+            for it in items:
+                db().execute("UPDATE srs SET interval=?, due=? WHERE qid=? AND user_id=?",
+                             (it["new"], it["new_due"], it["qid"], it["uid"]))
+            db().commit()
+    return {"dry": bool(dry), "count": len(items),
+            "overdue": sum(1 for i in items if i["overdue"]),
+            "total_days": sum(i["old"] - i["new"] for i in items),
+            "items": items[:60]}
+
+
 def ensure_purge_untouched():
     """旧版一次性自动清理已停用；保留函数名兼容启动调用。"""
     return
@@ -1786,8 +1846,8 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("修复：答题页和收藏练习里的收藏状态显示不正确，已收藏的题会显示成未收藏；\n"
-                     "修复：复习时选「困难」，下次复习天数反而比「一般」更远。\n"
+APP_RELEASE_NOTES = ("修复：复习时选「困难」的下一间隔一定短于「一般」，设置里四档天数填反时也按顺序生效；\n"
+                     "优化：此前按旧规则排得过远的题目，下次复习时间已按新规则缩短。\n"
                      "刷新页面即可生效。")
 
 
@@ -2822,6 +2882,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/admin/account/update": self.api_admin_account_update,
             "/api/admin/account/delete": self.api_admin_account_delete,
             "/api/admin/recalc-study": self.api_admin_recalc_study,
+            "/api/admin/recalc-hard": self.api_admin_recalc_hard,
             "/api/admin/purge-untouched": self.api_admin_purge_untouched,
             "/api/admin/paper/import": self.api_admin_paper_import,
             "/api/admin/paper/lock": self.api_admin_paper_lock,
@@ -5228,6 +5289,13 @@ class Handler(BaseHTTPRequestHandler):
         need_admin(p.get("token"))
         dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
         res = recalc_study_time(uid=str(p.get("uid") or "").strip() or None, dry=dry)
+        return self._send(200, res)
+
+    def api_admin_recalc_hard(self, p):
+        """按新曲线重算「上一次评困难」的间隔（管理员）。默认只预览，confirm=1 才写库。"""
+        need_admin(p.get("token"))
+        dry = str(p.get("confirm") or "").strip() not in ("1", "true", "yes")
+        res = recalc_hard_intervals(uid=str(p.get("uid") or "").strip() or None, dry=dry)
         return self._send(200, res)
 
     def api_qbanks_meta(self, p):

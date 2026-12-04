@@ -28,9 +28,11 @@ GROW_FACTOR = {5: 1.3, 4: 1.0, 3: 0.5}
 def add_days(days):
     return (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
 
-def grade_state(state, grade, pacing="std", intervals=None):
-    """state: dict(ease,interval,repetitions,lapses,status). grade in {1,3,4,5}.
-    返回新的 dict 含 due。interval 单位=天。intervals 可覆盖四档首次复习天数。"""
+def first_intervals(intervals=None):
+    """四档首学天数，并强制 困难 < 一般 < 熟悉。
+
+    用户可以在设置里自行填四档天数，填反了（困难 5 / 一般 3）就会出现
+    「越难推得越远」的选项。这里在算出结果前就归一，而不是相信用户填的顺序。"""
     configured = dict(DEFAULT_GRADE_INTERVALS)
     if isinstance(intervals, dict):
         for key in configured:
@@ -38,7 +40,15 @@ def grade_state(state, grade, pacing="std", intervals=None):
                 configured[key] = max(1, min(365, int(intervals.get(key, configured[key]))))
             except (TypeError, ValueError):
                 pass
-    first_interval = {5: configured["easy"], 4: configured["good"], 3: configured["hard"]}
+    first = {5: configured["easy"], 4: configured["good"], 3: configured["hard"]}
+    first[3] = max(1, min(first[3], first[4] - 1))     # 困难必须早于一般
+    first[5] = max(first[4] + 1, first[5])             # 熟悉必须晚于一般
+    return configured, first
+
+def grade_state(state, grade, pacing="std", intervals=None):
+    """state: dict(ease,interval,repetitions,lapses,status). grade in {1,3,4,5}。
+    返回新的 dict 含 due。interval 单位=天。intervals 可覆盖四档首次复习天数。"""
+    configured, first_interval = first_intervals(intervals)
     ease = float(state.get("ease") or 2.5)
     interval = int(state.get("interval") or 0)
     reps = int(state.get("repetitions") or 0)

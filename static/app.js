@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261204a';
+const APP_VER = 're1.2.0-preview.20261204b';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -245,7 +245,15 @@ const GRADE_DEF = [{ v: 1, n: '忘记', key: 'again' }, { v: 3, n: '困难', key
 let REVIEW_PREFS = { daily_limit: 40, intervals: { again: 1, hard: 1, good: 3, easy: 5 } };
 function gradeIntervalDays(grade) {
   const item = GRADE_DEF.find(x => x.v === +grade);
-  return Math.max(1, Number(REVIEW_PREFS.intervals[item?.key] || 1));
+  /* 没有服务端给的 review_intervals 时的兜底（练习/错题重练的档位条）。
+     用户把四档天数填反时也要保证 困难 < 一般 < 熟悉，别让按钮上出现「困难更远」。 */
+  const cfg = REVIEW_PREFS.intervals || {};
+  const again = Math.max(1, Number(cfg.again || 1));
+  const good = Math.max(2, Number(cfg.good || 3));
+  const hard = Math.max(1, Math.min(Number(cfg.hard || 1), good - 1));
+  const easy = Math.max(good + 1, Number(cfg.easy || 5));
+  const days = { again, hard, good, easy }[item?.key] ?? 1;
+  return Math.max(1, Number(days) || 1);
 }
 function gradeDueLabel(grade, card) {
   const table = card && card.review_intervals;

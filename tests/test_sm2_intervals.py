@@ -65,6 +65,18 @@ class GradeOrderTest(unittest.TestCase):
             self.assertGreater(got["interval"], 0)
             self.assertTrue(got["due"] > sm2.add_days(0))
 
+    def test_inverted_custom_days_are_normalized(self):
+        """用户在设置里把四档填反（困难 9 / 一般 3 / 熟悉 4）也要按顺序生效。"""
+        broken = {"again": 1, "hard": 9, "good": 3, "easy": 4}
+        for reps in (0, 1, 2, 4):
+            for interval in (0, 2, 9):
+                state = {"ease": 2.5, "interval": interval, "repetitions": reps,
+                         "lapses": 0, "status": "review"}
+                got = intervals(state, "std", broken)
+                with self.subTest(reps=reps, interval=interval):
+                    self.assertLessEqual(got[3], got[4])
+                    self.assertLessEqual(got[4], got[5])
+
 
 if __name__ == "__main__":
     unittest.main()
