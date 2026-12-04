@@ -1846,8 +1846,7 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("修复：复习时选「困难」的下一间隔一定短于「一般」，设置里四档天数填反时也按顺序生效；\n"
-                     "优化：此前按旧规则排得过远的题目，下次复习时间已按新规则缩短。\n"
+APP_RELEASE_NOTES = ("修复：复习时档位条上的「N 天后」偶尔还显示修复前的旧数字，现在每次打开题目都按当前进度重算；\n"
                      "刷新页面即可生效。")
 
 
@@ -1972,6 +1971,20 @@ def review_preferences(uid):
             except (TypeError, ValueError):
                 pass
     return {"daily_limit": daily_limit, "intervals": intervals}
+
+
+def review_interval_table(uid, state, cfg=None):
+    """四档间隔预览（复习档位条上的「N 天后」）。
+
+    必须在每次渲染时现算：卡片是会话开始时抓的，用户可能隔了很久才回来，
+    这期间评分、改评、管理员重算都会改变进度。旧版把算好的表塞进卡片一路带着走，
+    结果是「已经修好了，界面上还是旧数字」（困难比一般远）。
+    cfg 可传入已取好的 (pacing, intervals)，批量时避免重复查库。
+    """
+    pacing, intervals = cfg or (get_user_setting(uid, "review_pacing", "std") or "std",
+                                review_preferences(uid)["intervals"])
+    return {str(grade): sm2.grade_state(state, grade, pacing, intervals)["interval"]
+            for grade in (1, 3, 4, 5)}
 
 
 def workspace_image(value):
@@ -2844,6 +2857,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/practice/delete": self.api_practice_delete,
             "/api/note": self.api_note,
             "/api/fav": self.api_fav,
+            "/api/review-intervals": self.api_review_intervals,
             "/api/discard": self.api_discard,
             "/api/import/mydata": self.api_import_mydata,
             "/api/goal": self.api_goal,
@@ -3544,18 +3558,15 @@ class Handler(BaseHTTPRequestHandler):
                 ensure_srs_rows(uid, [r["qid"] for r in rows])   # 抽到的题补齐进度行（一次事务）
             cards = [clean_card(r, reveal=False) for r in rows]
             if mode == "review":
-                pacing = get_user_setting(uid, "review_pacing", "std") or "std"
-                intervals = review_preferences(uid)["intervals"]
+                cfg = (get_user_setting(uid, "review_pacing", "std") or "std",
+                       review_preferences(uid)["intervals"])
                 for card, row in zip(cards, rows):
                     state = {
                         "status": row["srs_status"], "interval": row["srs_interval"],
                         "repetitions": row["srs_repetitions"], "ease": row["srs_ease"],
                         "lapses": row["srs_lapses"],
                     }
-                    card["review_intervals"] = {
-                        str(grade): sm2.grade_state(state, grade, pacing, intervals)["interval"]
-                        for grade in (1, 3, 4, 5)
-                    }
+                    card["review_intervals"] = review_interval_table(uid, state, cfg)
             # 笔记随卡带到答题页：做题时也能直接看到 / 编辑本题的笔记（与「完整标注」「看解析」同一份）
             if cards:
                 favs = fav_qids(uid, [c["qid"] for c in cards])
@@ -3594,6 +3605,12 @@ class Handler(BaseHTTPRequestHandler):
             card = clean_card(r, reveal=True, uid=uid)
             # 正确答案旁边回顾「以前这道题我都选了什么」：新 → 旧，最多 8 次
             card["choice_hist"] = choice_history(uid, r["qid"])
+            # 揭晓答案时顺带把四档间隔现算一遍：界面不再用会话开始时抓到的旧数字
+            card["review_intervals"] = review_interval_table(uid, {
+                "status": (srs or {}).get("status"), "interval": (srs or {}).get("interval"),
+                "repetitions": (srs or {}).get("repetitions"), "ease": (srs or {}).get("ease"),
+                "lapses": (srs or {}).get("lapses"),
+            })
             return self._send(200, {"card": card, "srs": srs, "dropped": dropped})
 
         if path == "/api/browse":
@@ -4754,6 +4771,33 @@ class Handler(BaseHTTPRequestHandler):
                 db().execute("DELETE FROM notes WHERE qid=? AND user_id=?", (eqid, uid))
             db().commit()
         return self._send(200, {"ok": True, "text": text, "updated": ts if text else ""})
+
+    def api_review_intervals(self, p):
+        """批量现算四档间隔（复习会话恢复时用）。快照里带过来的旧数字一律作废。"""
+        uid = need_uid(p.get("token"))
+        raw = p.get("ids")
+        ids = []
+        if isinstance(raw, list):
+            for x in raw[:120]:
+                try:
+                    ids.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+        out = {}
+        if ids:
+            cfg = (get_user_setting(uid, "review_pacing", "std") or "std",
+                   review_preferences(uid)["intervals"])
+            for ch in _chunks(ids, 100):
+                for r in q_all("""SELECT q.id id, s.status st, s.interval iv, s.repetitions rp,
+                                         s.ease ea, s.lapses lp
+                                    FROM qdb.questions q
+                                    LEFT JOIN srs s ON s.qid = q.qid AND s.user_id = ?
+                                   WHERE q.id IN (%s)""" % ",".join("?" * len(ch)),
+                                (uid, *ch)):
+                    out[str(r["id"])] = review_interval_table(uid, {
+                        "status": r["st"], "interval": r["iv"], "repetitions": r["rp"],
+                        "ease": r["ea"], "lapses": r["lp"]}, cfg)
+        return self._send(200, {"tables": out})
 
     def api_fav(self, p):
         eqid = resolve_qid(int(p.get("id", 0)))

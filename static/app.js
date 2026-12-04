@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261204b';
+const APP_VER = 're1.2.0-preview.20261204c';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -265,6 +265,27 @@ function gradeDueLabel(grade, card) {
   const days = gradeIntervalDays(grade);
   return days === 1 ? '1 天后' : `${days} 天后`;
 }
+/* 四档间隔必须现算。卡片是会话开始时抓的，隔十几分钟再回来（或跨版本修复前后），
+   卡片上的 review_intervals 就是旧数字——「困难」比「一般」还远的老毛病会一直显示，
+   哪怕服务端早已改对。恢复会话时把队列剩下的题重新问一遍；问不到就删掉旧表，
+   退回到按设置算的天数（那个顺序已经被 normalize 过，不会倒挂）。 */
+async function syncReviewIntervals(S) {
+  if (!isRev(S)) return;
+  const rest = (S.queue || []).slice(S.idx || 0).filter(Boolean);
+  const ids = rest.map(c => c.id).filter(Boolean);
+  if (!ids.length) return;
+  try {
+    const d = await POST('/api/review-intervals', { ids });
+    const tables = (d && d.tables) || {};
+    rest.forEach(c => {
+      if (tables[String(c.id)]) c.review_intervals = tables[String(c.id)];
+      else delete c.review_intervals;
+    });
+    if (state.session === S && S.phase === 'question') renderCard();
+  } catch (e) {
+    rest.forEach(c => delete c.review_intervals);
+  }
+}
 const GRADE_BY_KEY = { '1': 1, '2': 3, '3': 4, '4': 5 };
 /* 揭晓答案后有一小段「不接评分」的窗口：连点 / 长按重复触发的第二下会落到
    刚出现的档位条上，最常见的落点就是「困难」。0.3 秒足够挡住误触，又不影响正常评分。 */
@@ -369,6 +390,7 @@ function resumeSession() {
     loadUlStore();                  // 划线一起接回来
     renderCard();
     ensureGid(state.session);        // 老快照没有组号：补建一组，回溯才接得上
+    syncReviewIntervals(state.session);   // 快照里的四档天数可能已经过期，重新算
   } catch (e) {
     // 快照损坏 / 结构不兼容：清理后回总览，保证按钮永远不会「没反应」
     console.error('恢复练习失败，已清理本地快照', e);
@@ -3407,6 +3429,8 @@ async function doReveal() {
   const S = state.session, c = S.queue[S.idx];
   stopLimitTimer();
   try { const d = await API('/api/question?id=' + c.id); S.full = d.card; } catch (e) { return fatal(e); }
+  // 揭晓时服务端会现算四档天数：换掉卡片上那份旧的，档位条不再显示过期数字
+  if (isRev(S) && S.full && S.full.review_intervals) c.review_intervals = S.full.review_intervals;
   // 复习：记下「这题已展开解析」与当时的选项，跳回上一题时才还原得出来
   if (isRev(S)) {
     S.fulls = S.fulls || {};
