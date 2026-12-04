@@ -19,8 +19,11 @@ FIRST_INTERVAL = {5: 4, 4: 2, 3: 1}
 # 首次评分（含忘记后重新学习）的基准间隔，服务端可从用户设置覆盖。
 GRADE_INTERVAL_KEYS = {1: "again", 3: "hard", 4: "good", 5: "easy"}
 DEFAULT_GRADE_INTERVALS = {"again": 1, "hard": 1, "good": 3, "easy": 5}
-# 评分对 ease 增长的影响系数（越大越容易拉长间隔）
-GROW_FACTOR = {5: 1.3, 4: 1.0, 3: 1.2}
+# 评分对间隔增长的系数：必须满足 困难 < 一般 < 熟悉。
+# 早期这张表写的是 3: 1.2 / 4: 1.0 —— 乘上 ease 之后，评「困难」反而比「一般」拉得更长
+# （同一题 12 天间隔：困难 36 天、一般 30 天，两者还常常一样长），难题被越推越远，
+# 下次回来照样困难。困难档按 Anki 的 1.25 倍左右取值，即 ease × 0.5。
+GROW_FACTOR = {5: 1.3, 4: 1.0, 3: 0.5}
 
 def add_days(days):
     return (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
@@ -51,18 +54,26 @@ def grade_state(state, grade, pacing="std", intervals=None):
             lapses += 1
         status = "learning"
     else:
+        cur = interval
         reps += 1
         if reps == 1:
             # 首学（含 relearn 后恢复）：档位直接决定起点，具体天数由四档设置决定
             interval = first_interval[grade]
         elif reps == 2:
             # 第二次：按当前 ease 放开，从此开始指数增长
-            interval = max(first_interval[grade] + 1, round(interval * ease * GROW_FACTOR[grade]))
+            interval = max(first_interval[grade] + 1, round(cur * ease * GROW_FACTOR[grade]))
         else:
-            interval = max(interval + 1, round(interval * ease * GROW_FACTOR[grade]))
+            interval = max(cur + 1, round(cur * ease * GROW_FACTOR[grade]))
         # 首次间隔由用户设置精确决定；复习过一次后，节奏档才影响后续自动增长。
         if reps > 1:
             interval = max(1, round(interval * mult))
+            if grade == 3:
+                # 兜底：困难档无论在什么 ease、怎么取整、哪种节奏下，都要比一般档更早回来。
+                # 否则界面上会出现「困难 36 天后 · 一般 30 天后」这种反直觉的选项。
+                good_iv = (max(first_interval[4] + 1, round(cur * ease)) if reps == 2
+                           else max(cur + 1, round(cur * ease)))
+                good_iv = max(1, round(good_iv * mult))
+                interval = max(1, min(interval, good_iv - 1))
         # SM-2 ease 更新
         ease = ease + (0.1 - (5 - grade) * (0.08 + (5 - grade) * 0.02))
         if ease < 1.3:

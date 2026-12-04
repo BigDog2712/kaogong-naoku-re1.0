@@ -2064,10 +2064,16 @@ html[data-theme="dark"] {
   background:linear-gradient(110deg,var(--study-tint) 15%,color-mix(in srgb,var(--study-tint) 82%,transparent));
   opacity:var(--folio-mask,.78);
 }
-/* 总览大卡片与周围玻璃卡片共用边缘规则，避免深色自定义主题下出现黑色硬描边。 */
-.folio-study {border-color:var(--glass-edge)}
-.folio-study[data-text-shadow="soft"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) {text-shadow:0 1px 3px #0008}
-.folio-study[data-text-shadow="strong"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) {text-shadow:0 1px 2px #000b,0 0 7px #0008}
+/* 总览卡片背景图铺满至边缘；文字颜色由右上角设置按需切换。 */
+.folio-study {border-color:transparent}
+.folio-study[data-text-color="dark"] {--folio-rail-ink:#141816;--folio-rail-muted:#343b37}
+.folio-study[data-text-color="light"] {--folio-rail-ink:#fff;--folio-rail-muted:#f2f5f3}
+.folio-study[data-text-color="dark"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc),
+.folio-study[data-text-color="dark"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) * {color:#141816}
+.folio-study[data-text-color="light"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc),
+.folio-study[data-text-color="light"] :is(.folio-study-head,.folio-study-metrics,.folio-hero-acc) * {color:#fff}
+.folio-study[data-text-color="dark"] .folio-study-actions .dash-action {color:#141816}
+.folio-study[data-text-color="light"] .folio-study-actions .dash-action {color:#fff}
 .folio-study-head {display:flex;align-items:center;justify-content:space-between;gap:0 12px;flex-wrap:wrap}
 .folio-study-date {margin:0;color:var(--folio-rail-muted);font-size:1.02rem;font-weight:650;overflow-wrap:anywhere}
 .folio-study-links,.folio-study-actions {display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}
@@ -3181,6 +3187,7 @@ html[data-theme="dark"] .palette-preview {
   position:relative;z-index:1;font-size:.7rem;letter-spacing:.14em;color:#e8edf6;
   text-shadow:0 1px 3px #00000073;
 }
+.workspace-text-color-fld {display:grid;gap:6px}
 .workspace-mask-fld {display:grid;gap:6px}
 .workspace-mask-fld output {font-weight:700;font-variant-numeric:tabular-nums;color:var(--ink-2)}
 .workspace-mask-fld input[type=range] {width:100%;accent-color:var(--brand)}

@@ -677,7 +677,7 @@ def purge_untouched_progress(uid=None, dry=True):
     where.append("""NOT EXISTS (SELECT 1 FROM practice_items i
                              JOIN practice_groups gp ON gp.gid=i.gid
                             WHERE i.qid=s.qid AND i.uid=s.user_id
-                              AND gp.mode='review')""")
+                              AND gp.mode='review' AND i.graded_at IS NOT NULL)""")
     where.append("""NOT EXISTS (SELECT 1 FROM reviews r
                              WHERE r.qid=s.qid AND r.user_id=s.user_id
                                AND IFNULL(r.grade,0)>=3)""")
@@ -727,18 +727,8 @@ def purge_untouched_progress(uid=None, dry=True):
 
 
 def ensure_purge_untouched():
-    """发版后自动清一次「没作答却进了复习」的进度（只跑一次，标记写进 settings）。
-
-    写在这里而不是手动跑：用户发现这件事时人已经在复习页里了，
-    等服务起来就自动干净，不用再教他点哪个按钮。
-    """
-    if get_setting(PURGE_UNTOUCHED_KEY) == "1":
-        return
-    res = purge_untouched_progress(uid=None, dry=False)
-    set_setting(PURGE_UNTOUCHED_KEY, "1")
-    db().commit()
-    print(f"[review] 已把 {res['count']} 道「没作答却进了复习」的题退回未作答"
-          f"（涉及 {res['users']} 个账号）")
+    """旧版一次性自动清理已停用；保留函数名兼容启动调用。"""
+    return
 
 
 def ensure_study_time_recalc():
@@ -1796,9 +1786,8 @@ def get_setting(key, default=None):
 
 
 APP_RELEASE_VERSION = app_ver()
-APP_RELEASE_NOTES = ("新增：到期复习可选择完整复习、按时长复习或按今日目标复习；\n"
-                     "优化：锁定试卷设置在题库更新后继续保留，且不进入日常练习；\n"
-                     "修复：总览卡片边框与其他卡片统一，并可设置文字阴影。\n"
+APP_RELEASE_NOTES = ("修复：答题页和收藏练习里的收藏状态显示不正确，已收藏的题会显示成未收藏；\n"
+                     "修复：复习时选「困难」，下次复习天数反而比「一般」更远。\n"
                      "刷新页面即可生效。")
 
 
@@ -1955,7 +1944,7 @@ def workspace_preferences(uid, day):
         saved = {}
     prefs = {**{"signature": "", "signature_image": "", "background": "", "mode": "new",
                 "card_ratio": "16:9", "card_fields": ["today", "history"],
-                "card_mask": WORKSPACE_MASK_DEFAULT, "card_text_shadow": "off"}, **saved}
+                "card_mask": WORKSPACE_MASK_DEFAULT, "card_text_color": "auto"}, **saved}
     fields = [x for x in (prefs.get("card_fields") or []) if x in WORKSPACE_FIELDS]
     mask = prefs.get("card_mask")
     if type(mask) is not int or not 0 <= mask <= 100:
@@ -1965,7 +1954,7 @@ def workspace_preferences(uid, day):
         else "16:9",
         "card_fields": fields or ["today", "history"],
         "card_mask": mask,
-        "card_text_shadow": prefs.get("card_text_shadow") if prefs.get("card_text_shadow") in ("off", "soft", "strong") else "off",
+        "card_text_color": prefs.get("card_text_color") if prefs.get("card_text_color") in ("auto", "dark", "light") else "auto",
         "day": day, "minutes": prefs.get("minutes") if prefs.get("day") == day else None,
     }
 
@@ -2124,6 +2113,22 @@ def clean_card(row, reveal=False, uid=DEFAULT_UID):
     else:
         d["verified"] = None
     return d
+
+def fav_qids(uid, qids):
+    """这批判题里哪些已经被本人收藏（返回 qid 集合）。
+
+    抽题接口返回的是做题阶段的卡片（clean_card reveal=False），只有看解析时才带 fav；
+    于是答题页「☆ 收藏」永远显示未收藏，收藏练习里也看不到 ★，点了还以为没生效。
+    这里一次批量补齐，别再按题逐条查。
+    """
+    got = set()
+    ids = [q for q in qids if q]
+    for ch in _chunks(ids):
+        got.update(r["qid"] for r in q_all(
+            "SELECT qid FROM favorites WHERE user_id=? AND qid IN (%s)" % ",".join("?" * len(ch)),
+            (uid, *ch)))
+    return got
+
 
 def plain_text(html, n=None):
     """题干/材料去 HTML 标签，取纯文本（导出与搜索摘要用）。"""
@@ -3367,6 +3372,7 @@ class Handler(BaseHTTPRequestHandler):
                 cards, meta = exam_compose(uid, g("exam") or "guokao", g("variant") or "", g("paper") or "")
                 if cards:
                     ensure_srs_rows(uid, [c["qid"] for c in cards])
+                    favs = fav_qids(uid, [c["qid"] for c in cards])
                     memo = {}
                     for ch in _chunks([c["qid"] for c in cards]):
                         for nt in q_all("SELECT qid,text,updated FROM notes WHERE user_id=? AND qid IN (%s)"
@@ -3376,6 +3382,7 @@ class Handler(BaseHTTPRequestHandler):
                         nt = memo.get(c["qid"])
                         c["note"] = nt["text"] if nt else ""
                         c["note_updated"] = nt["updated"] if nt else ""
+                        c["fav"] = 1 if c["qid"] in favs else 0
                 return self._send(200, {"mode": "exam", "count": len(cards), "cards": cards,
                                         "exam": meta})
             cond, args = build_where(g("module"), g("category"), g("kadian"))
@@ -3490,6 +3497,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
             # 笔记随卡带到答题页：做题时也能直接看到 / 编辑本题的笔记（与「完整标注」「看解析」同一份）
             if cards:
+                favs = fav_qids(uid, [c["qid"] for c in cards])
                 memo = {}
                 for ch in _chunks([c["qid"] for c in cards]):
                     for nt in q_all("SELECT qid,text,updated FROM notes WHERE user_id=? AND qid IN (%s)"
@@ -3499,6 +3507,7 @@ class Handler(BaseHTTPRequestHandler):
                     nt = memo.get(c["qid"])
                     c["note"] = nt["text"] if nt else ""
                     c["note_updated"] = nt["updated"] if nt else ""
+                    c["fav"] = 1 if c["qid"] in favs else 0     # 收藏状态跟着卡片走，按钮才不会永远「☆」
             review_cfg = review_preferences(uid) if mode == "review" else None
             completed_today = q_one("""SELECT COUNT(*) n FROM practice_items it
                                       JOIN practice_groups gp ON gp.gid=it.gid
@@ -4487,10 +4496,13 @@ class Handler(BaseHTTPRequestHandler):
                 "study_ms": group_ms, "qids": qids}
 
     def api_admin_purge_untouched(self, p):
-        """管理员：把「没作答却进了复习」的题从复习计划里退回未作答。dry=1 只预览。"""
+        """管理员清理从未作答的误入复习题；默认只预览，执行须明确 confirm=1。"""
         need_admin(p.get("token"))
-        dry = str(p.get("dry") or "").strip() in ("1", "true", "yes")
-        res = purge_untouched_progress(uid=str(p.get("uid") or "").strip() or None, dry=dry)
+        uid = str(p.get("uid") or "").strip()
+        if not uid:
+            return self._send(400, {"error": "请指定要检查的账号 uid"})
+        dry = str(p.get("confirm") or "").strip() not in ("1", "true", "yes")
+        res = purge_untouched_progress(uid=uid, dry=dry)
         return self._send(200, res)
 
     def api_exam_delete(self, p):
@@ -4687,7 +4699,11 @@ class Handler(BaseHTTPRequestHandler):
         if not eqid:
             return self._send(404, {"error": "no question"})
         uid = need_uid(p.get("token"))
-        on = bool(p.get("on"))
+        # 只认真正的真值：老写 bool(p.get("on")) 时，字符串 "0"/"false" 会被当成「收藏」，
+        # 于是「取消收藏」反而又插了一条，按钮看着点了没反应。
+        raw = p.get("on")
+        on = raw is True or (isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw != 0) \
+            or (isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes", "on"))
         ensure_srs_rows(uid, [eqid])   # 没进度行就补一条，保证后续评分/错题本可用
         with _LOCK:
             if on:
@@ -4695,7 +4711,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 db().execute("DELETE FROM favorites WHERE qid=? AND user_id=?", (eqid, uid))
             db().commit()
-        return self._send(200, {"ok": True, "on": on})
+        # 回一个「库里现在的真实状态」，前端按它渲染，不靠本地取反猜
+        saved = 1 if q_one("SELECT 1 x FROM favorites WHERE qid=? AND user_id=?", (eqid, uid)) else 0
+        return self._send(200, {"ok": True, "on": bool(saved), "fav": saved})
 
     def api_discard(self, p):
         """丢弃 / 恢复一道题。
@@ -5622,11 +5640,11 @@ class Handler(BaseHTTPRequestHandler):
                 if type(mask) is not int or not 0 <= mask <= 100:
                     raise ValueError("卡片蒙版须为 0 至 100 的整数（百分比）")
                 changes["card_mask"] = mask
-            if "card_text_shadow" in p:
-                shadow = p["card_text_shadow"]
-                if shadow not in ("off", "soft", "strong"):
-                    raise ValueError("请选择有效的文字阴影样式")
-                changes["card_text_shadow"] = shadow
+            if "card_text_color" in p:
+                color = p["card_text_color"]
+                if color not in ("auto", "dark", "light"):
+                    raise ValueError("请选择有效的总览文字颜色")
+                changes["card_text_color"] = color
             if "minutes" in p:
                 minutes = p["minutes"]
                 if p.get("day") != day:

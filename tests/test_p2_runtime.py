@@ -243,6 +243,10 @@ const isRev = () => true;
 const qElapsed = () => 123;
 const stopLimitTimer = () => {};
 const toast = text => events.push(['toast', text]);
+// doGrade 评分成功后会顺手刷新顶栏的「下次复习」提示，这里给个最小 DOM 即可
+const document = { getElementById: () => null };
+// 「揭晓答案后 0.3 秒内不接评分」的防误触闸门由外层提供，这里放开以便测评分流程本身
+const gradeReady = () => true;
 const markPractice = () => events.push(['mark']);
 const refreshSide = () => {};
 const saveSession = () => {};

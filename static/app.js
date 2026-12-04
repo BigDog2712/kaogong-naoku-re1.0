@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261202c';
+const APP_VER = 're1.2.0-preview.20261204a';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -258,6 +258,10 @@ function gradeDueLabel(grade, card) {
   return days === 1 ? '1 天后' : `${days} 天后`;
 }
 const GRADE_BY_KEY = { '1': 1, '2': 3, '3': 4, '4': 5 };
+/* 揭晓答案后有一小段「不接评分」的窗口：连点 / 长按重复触发的第二下会落到
+   刚出现的档位条上，最常见的落点就是「困难」。0.3 秒足够挡住误触，又不影响正常评分。 */
+const GRADE_ARM_MS = 320;
+function gradeReady(S) { return !S || !S.gradeArmedAt || Date.now() >= S.gradeArmedAt; }
 /* 复习模式点选项答对时，自动写进记忆曲线的档位：熟悉程度 3 =「一般」(good)，即 SM2 的 grade 4。
    想改成答对记「困难」就把这里换成 3，记「熟悉」换成 5。 */
 /* 复习键盘：作答前 1-4 选 A-D（作答后同一个键改为选掌握程度） */
@@ -713,7 +717,7 @@ function renderWorkspaceHero(hero, stats, prefs) {
   hero.style.setProperty('--folio-mask', String(mask / 100));
   hero.classList.toggle('has-cover', Boolean(source));
   hero.classList.toggle('is-sheer', mask < 55);
-  hero.dataset.textShadow = ['off', 'soft', 'strong'].includes(prefs?.card_text_shadow) ? prefs.card_text_shadow : 'off';
+  hero.dataset.textColor = ['auto', 'dark', 'light'].includes(prefs?.card_text_color) ? prefs.card_text_color : 'auto';
 }
 
 function heroMask(prefs) {
@@ -819,9 +823,9 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
       ${signature ? '' : `<label class="fld workspace-mask-fld">卡片蒙版<output data-mask-out for="wk-mask"></output>
         <input type="range" id="wk-mask" name="mask" min="0" max="100" step="2">
         <small>数值越大，背景图越淡、字越清楚；0 为图片原样，100 为纯纸色。</small></label>
-      <label class="fld workspace-shadow-fld">文字阴影
-        <select name="text_shadow"><option value="off">关闭</option><option value="soft">柔和</option><option value="strong">清晰</option></select>
-        <small>在背景和文字颜色接近时增强文字辨识度。</small></label>`}
+      <label class="fld workspace-text-color-fld">文字颜色
+        <select name="text_color"><option value="auto">默认</option><option value="dark">黑色文字</option><option value="light">白色文字</option></select>
+        <small>选择总览卡片文字颜色，适配不同背景图。</small></label>`}
       <button type="button" class="btn ghost" data-reset>${signature ? '移除图标' : '恢复默认背景'}</button>
     </div>
     <p class="sub" role="status"></p><button class="btn ok" type="submit">保存</button>
@@ -846,8 +850,8 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
   renderImage(prefs[key]);
   const veil = form.querySelector('.workspace-cover-veil');
   const maskInput = form.elements.mask;
-  const shadowSelect = form.elements.text_shadow;
-  if (shadowSelect) shadowSelect.value = ['off', 'soft', 'strong'].includes(prefs.card_text_shadow) ? prefs.card_text_shadow : 'off';
+  const textColorSelect = form.elements.text_color;
+  if (textColorSelect) textColorSelect.value = ['auto', 'dark', 'light'].includes(prefs.card_text_color) ? prefs.card_text_color : 'auto';
   const maskOut = form.querySelector('[data-mask-out]');
   const syncMask = () => {
     const value = Number(maskInput.value);
@@ -925,7 +929,7 @@ async function openWorkspaceEditor(section, trigger, hero, stats) {
       }
       updates.card_ratio = nextRatio;
       updates.card_mask = Number(form.elements.mask.value);
-      updates.card_text_shadow = shadowSelect.value;
+      updates.card_text_color = textColorSelect.value;
     }
     if (imageChange !== undefined) updates[key] = imageChange;
     const controls = [...form.elements].filter(control => !control.disabled);
@@ -1566,14 +1570,17 @@ function renderCard() {
   // 原临时标记入口统一作为收藏，所有练习页面使用同一份收藏数据。
   const mb = document.getElementById('t-mark');
   if (mb) mb.onclick = async (event) => {
-    const on = !c.fav;
+    const btn = event.currentTarget;
+    if (btn.dataset.busy) return;
+    btn.dataset.busy = '1'; btn.disabled = true;
     try {
-      await POST('/api/fav', { id: c.id, on });
-      c.fav = on ? 1 : 0;
-      event.currentTarget.classList.toggle('on', on);
-      event.currentTarget.textContent = on ? '★ 已收藏' : '☆ 收藏';
+      const d = await POST('/api/fav', { id: c.id, on: !c.fav });
+      c.fav = (d && (d.fav || d.on)) ? 1 : 0;
+      btn.classList.toggle('on', !!c.fav);
+      btn.textContent = c.fav ? '★ 已收藏' : '☆ 收藏';
       refreshSide();
     } catch (error) { toast('收藏失败：' + (error.message || error)); }
+    finally { delete btn.dataset.busy; btn.disabled = false; }
   };
   // 功能2：单题限时倒计时
   const answerable = !isRev(S);
@@ -2907,12 +2914,28 @@ function renderRevAct(act, c) {
 function bindQtools(act, c, f) {
   const favB = document.getElementById('t-fav');
   if (favB) favB.onclick = async () => {
-    const on = !f.fav;
-    await POST('/api/fav', { id: c.id, on });
-    f.fav = on ? 1 : 0;
-    favB.classList.toggle('on', !!on);
-    favB.textContent = on ? '★ 已收藏' : '☆ 收藏';
-    refreshSide();
+    if (favB.dataset.busy) return;                 // 连点只发一次
+    favB.dataset.busy = '1';
+    favB.disabled = true;
+    const on = !(f.fav || c.fav);
+    try {
+      // 按服务端回来的真实状态渲染：本地取反 + 静默失败，是「点了没反应」的老原因
+      const d = await POST('/api/fav', { id: c.id, on });
+      const saved = (d && (d.fav || d.on)) ? 1 : 0;
+      f.fav = saved;
+      if (c !== f) c.fav = saved;
+      const S = state.session;
+      const q = S && S.queue && S.queue[S.idx];
+      if (q && q.id === c.id) q.fav = saved;       // 翻回这一题仍然是 ★
+      favB.classList.toggle('on', !!saved);
+      favB.textContent = saved ? '★ 已收藏' : '☆ 收藏';
+      refreshSide();
+    } catch (error) {
+      toast('收藏失败：' + (error.message || error));
+    } finally {
+      delete favB.dataset.busy;
+      favB.disabled = false;
+    }
   };
   const detailB = document.getElementById('t-detail');
   if (detailB) detailB.onclick = () => { location.hash = '#/detail?id=' + c.id; };
@@ -3388,6 +3411,9 @@ async function doReveal() {
     if (!S.chosen) S.ansShown = true;      // 直接揭晓：答案不再打码，和自动展开的解析保持一致
   }
   S.phase = 'answer'; renderOptions();
+  // 答案刚揭晓的这一小段时间不接评分：手机上连点的第二下常常落在刚冒出来的
+  // 档位条上（尤其是「困难」），用户会看到自己没点过的档位被记上。
+  S.gradeArmedAt = Date.now() + GRADE_ARM_MS;
   // 只有真的选了选项才落一条作答流水：复习模式里「直接看答案与解析」不算作答，
   // 否则单纯核对答案会被记成一次答错，拖累今日正确率与历史答案。
   const ans = (S.full && S.full.answer) || '';
@@ -3587,6 +3613,7 @@ async function doGrade(g, opt) {
   const S = state.session; if (!S) return;
   const c = S.queue[S.idx]; if (!c) return;
   if (S._grading) return;                     // 连按 1/2/3/4 不能重复评分
+  if (!gradeReady(S)) return;                 // 刚揭晓答案的一瞬：连点会被误记成其它档位
   const rev = isRev(S);
   S.rev = S.rev || {};
   const rec = rev ? (S.rev[c.id] = S.rev[c.id] || {}) : null;
@@ -4796,9 +4823,16 @@ async function viewDetail(id, from) {
     if (history.length > 1) history.back();
     else location.hash = '#/browse';
   };
-  document.getElementById('d-fav').onclick = async (e) => {
-    const on = !c.fav; await POST('/api/fav', { id: c.id, on }); c.fav = on ? 1 : 0;
-    const b = document.getElementById('d-fav'); b.classList.toggle('on', !!on); b.textContent = on ? '★ 已收藏' : '☆ 收藏'; refreshSide();
+  document.getElementById('d-fav').onclick = async () => {
+    const b = document.getElementById('d-fav');
+    if (b.dataset.busy) return;
+    b.dataset.busy = '1'; b.disabled = true;
+    try {
+      const d2 = await POST('/api/fav', { id: c.id, on: !c.fav });
+      c.fav = (d2 && (d2.fav || d2.on)) ? 1 : 0;
+      b.classList.toggle('on', !!c.fav); b.textContent = c.fav ? '★ 已收藏' : '☆ 收藏'; refreshSide();
+    } catch (error) { toast('收藏失败：' + (error.message || error)); }
+    finally { delete b.dataset.busy; b.disabled = false; }
   };
   bindNoteBox(app, c);     // 与「练习 / 看解析」同一份笔记
   const ddb = document.getElementById('d-drop');
