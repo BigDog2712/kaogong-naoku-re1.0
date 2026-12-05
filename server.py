@@ -1548,6 +1548,13 @@ def ensure_tables():
         key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS user_settings(
         uid TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(uid,key));
+    -- 练习进度快照（多端续做）：换设备接着做的唯一来源。
+    -- 只存进度骨架——题号列表 + 每题选了什么 + 本题第几题，题干不进库，
+    -- 恢复时按题号重新取（POST /api/session/cards）。整组题干传上去太重：
+    -- 复习一组最多 500 道，几百 KB 每答一题上传一次，手机上根本扛不住。
+    CREATE TABLE IF NOT EXISTS practice_snapshots(
+        uid TEXT NOT NULL, key TEXT NOT NULL, data TEXT, saved_at TEXT,
+        PRIMARY KEY(uid, key));
     CREATE TABLE IF NOT EXISTS paper_locks(
         paper_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0, updated TEXT);
     CREATE TABLE IF NOT EXISTS exam_history(
@@ -1926,7 +1933,8 @@ def _delete_account_data(uid):
                        ("favorites", "user_id"), ("doubt_status", "user_id"), ("exam_history", "user_id"),
                        ("practice_items", "uid"), ("practice_groups", "uid"), ("study_time", "uid"),
                        ("grade_undo", "user_id"),
-                       ("discarded", "uid"), ("user_settings", "uid"), ("sessions", "uid")):
+                       ("discarded", "uid"), ("user_settings", "uid"), ("sessions", "uid"),
+                       ("practice_snapshots", "uid")):
         db().execute("DELETE FROM %s WHERE %s=?" % (table, col), (uid,))
     db().execute("DELETE FROM teacher_links WHERE teacher_uid=? OR student_uid=?", (uid, uid))
     db().execute("DELETE FROM pushed_questions WHERE from_uid=? OR to_uid=?", (uid, uid))
@@ -2871,6 +2879,9 @@ class Handler(BaseHTTPRequestHandler):
             "/api/account/reset-practice": self.api_account_reset,
             "/api/study-time": self.api_study_time,
             "/api/prefs": self.api_prefs,
+            # 多端续做：进度快照与按题号取题
+            "/api/session": self.api_session_save,
+            "/api/session/cards": self.api_session_cards,
             "/api/workspace": self.api_workspace,
             # 陪伴者（只读督导）
             "/api/live/ping": self.api_live_ping,
@@ -3348,6 +3359,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/workspace":
             uid = need_uid(g("token"))
             return self._send(200, {"ok": True, "workspace": workspace_preferences(uid, today())})
+
+        if path == "/api/session":
+            # 多端续做：取回账号里最近一次的练习进度骨架（换设备接着做的唯一来源）。
+            # 与 /api/prefs 分开存：偏好像素级同步走合并语义，进度是「整份覆盖 + 时间戳大的赢」。
+            uid = need_uid(g("token"))
+            key = (g("key") or "main")[:40]
+            row = q_one("SELECT data, saved_at FROM practice_snapshots WHERE uid=? AND key=?", (uid, key))
+            data = None
+            if row and row["data"]:
+                try:
+                    data = json.loads(row["data"])
+                except Exception:
+                    data = None
+            if not isinstance(data, dict):
+                data = None
+            return self._send(200, {"ok": True, "data": data,
+                                    "saved_at": row["saved_at"] if row else ""})
 
         if path == "/api/prefs":
             # 本机偏好（主题、字号、答题模式、限时、题量、宽度、右键手势、已做缓存）随应用账号走，不再依赖 WorkBuddy 云账号
@@ -5824,6 +5852,96 @@ class Handler(BaseHTTPRequestHandler):
             db().commit()
         return self._send(200, {"ok": True, "updated": ts})
 
+    def api_session_save(self, p):
+        """多端续做：把「做到第几题、每题选了什么」存进账号。
+
+        只存进度骨架（题号列表 + 作答 + 统计），题干不进库：整组题传上去太重，
+        复习一组最多 500 道、几百 KB，每答一题上传一次手机上扛不住。
+        恢复时按题号重新取题干（POST /api/session/cards）。
+        """
+        uid = need_uid(p.get("token"))
+        key = str(p.get("key") or "main")[:40]
+        if p.get("clear"):
+            with _LOCK:
+                db().execute("DELETE FROM practice_snapshots WHERE uid=? AND key=?", (uid, key))
+                db().commit()
+            return self._send(200, {"ok": True, "cleared": 1})
+        data = p.get("data")
+        if not isinstance(data, dict) or data.get("kind") != "study":
+            return self._send(400, {"ok": False, "error": "data 必须是练习进度对象"})
+        if not isinstance(data.get("qids"), list) or not data.get("qids"):
+            return self._send(400, {"ok": False, "error": "缺少题号列表"})
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(raw) > 400_000:
+            return self._send(413, {"ok": False, "error": "进度快照过大"})
+        at = _int(data.get("savedAt"), 0)
+        with _LOCK:
+            cur = q_one("SELECT data, saved_at FROM practice_snapshots WHERE uid=? AND key=?", (uid, key))
+            if cur and cur["data"]:
+                try:
+                    old = json.loads(cur["data"]) or {}
+                except Exception:
+                    old = {}
+                # 两台设备各做一半时「最后落盘的那份算数」。老设备把更旧的进度推上来
+                # 不能盖掉新的（手机已经做到第 12 题，PC 还停在第 3 题）。
+                if _int(old.get("savedAt"), 0) > at:
+                    return self._send(200, {"ok": True, "stale": 1, "saved_at": cur["saved_at"]})
+            ts = now()
+            db().execute("INSERT OR REPLACE INTO practice_snapshots(uid,key,data,saved_at) VALUES(?,?,?,?)",
+                         (uid, key, raw, ts))
+            db().commit()
+        return self._send(200, {"ok": True, "saved_at": ts})
+
+    def api_session_cards(self, p):
+        """按题号把一组题的题干取回来：换设备接着做时用。
+
+        走 POST 而不是把题号拼进 query string —— 复习组最多 500 道，
+        拼进地址栏会越过网关 8KB 的请求行上限，直接 414（页面上只显示「网络连接失败」）。
+        """
+        uid = need_uid(p.get("token"))
+        raw = p.get("ids")
+        ids = []
+        seen = set()
+        for x in (raw if isinstance(raw, list) else []):
+            v = _int(x, 0)
+            if v > 0 and v not in seen:
+                seen.add(v)
+                ids.append(v)
+        ids = ids[:600]
+        if not ids:
+            return self._send(200, {"ok": True, "count": 0, "cards": []})
+        mode = str(p.get("mode") or "")
+        ph = ",".join("?" * len(ids))
+        rows = q_all("SELECT * FROM qdb.questions WHERE id IN (%s)" % ph, tuple(ids))
+        order = {v: i for i, v in enumerate(ids)}
+        rows.sort(key=lambda r: order.get(r["id"], len(ids)))   # 保持原组顺序
+        cards = [clean_card(r, reveal=False) for r in rows]
+        if cards:
+            favs = fav_qids(uid, [c["qid"] for c in cards])
+            memo = {}
+            for ch in _chunks([c["qid"] for c in cards]):
+                for nt in q_all("SELECT qid,text,updated FROM notes WHERE user_id=? AND qid IN (%s)"
+                                % ",".join("?" * len(ch)), (uid, *ch)):
+                    memo[nt["qid"]] = nt
+            for c in cards:
+                nt = memo.get(c["qid"])
+                c["note"] = nt["text"] if nt else ""
+                c["note_updated"] = nt["updated"] if nt else ""
+                c["fav"] = 1 if c["qid"] in favs else 0
+        if mode == "review" and cards:
+            # 复习的四档天数随卡走，和 /api/next 一致：续做时改掌握程度才看得到当前天数
+            cfg = (get_user_setting(uid, "review_pacing", "std") or "std",
+                   review_preferences(uid)["intervals"])
+            for c in cards:
+                sr = q_one("SELECT * FROM srs WHERE qid=? AND user_id=?", (c["qid"], uid))
+                st = dict(sr) if sr else {}
+                c["review_intervals"] = review_interval_table(uid, {
+                    "status": st.get("status"), "interval": st.get("interval"),
+                    "repetitions": st.get("repetitions"), "ease": st.get("ease"),
+                    "lapses": st.get("lapses"),
+                }, cfg)
+        return self._send(200, {"ok": True, "count": len(cards), "cards": cards})
+
     def api_study_time(self, p):
         """累计学习时长（毫秒）。前端在答题页 / 解析页按秒累计，每 20 秒或离开页面时上报一次。
 
@@ -5903,6 +6021,8 @@ class Handler(BaseHTTPRequestHandler):
             db().execute("DELETE FROM grade_undo WHERE user_id=?", (uid,))
             n_time = db().execute("DELETE FROM study_time WHERE uid=?", (uid,)).rowcount
             n_drop = db().execute("DELETE FROM discarded WHERE uid=?", (uid,)).rowcount
+            # 进度骨架不清，换设备登录又会被「继续上次刷题」拉回一组已经清掉的题
+            db().execute("DELETE FROM practice_snapshots WHERE uid=?", (uid,))
             # 偏好里还存着「已做题目缓存」，不清掉的话换设备登录又会被拉回来
             raw = get_user_setting(uid, "prefs")
             if raw:

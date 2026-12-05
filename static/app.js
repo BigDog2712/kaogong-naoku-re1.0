@@ -8,7 +8,7 @@
    旧版页面被浏览器 / CDN 边缘节点用 max-age=86400 强缓存，导致"改了代码但打开还是旧界面"。
    这里让脚本核对页面里的版本标记：不一致就一次性跳到带版本号的新地址，
    绕过浏览器与边缘节点的两层缓存。kg_healed 防止极端情况下死循环。 */
-const APP_VER = 're1.2.0-preview.20261204c';
+const APP_VER = 're1.2.0-preview.20261205b';
 let HEALING = false;
 (function selfHeal() {
   try {
@@ -300,8 +300,15 @@ const KEY2OPT = { '1': 'A', '2': 'B', '3': 'C', '4': 'D' };
 const REV_AUTO_GRADE = 4;
 const REV_AUTO_GRADE_NAME = (GRADE_DEF.find(x => x.v === REV_AUTO_GRADE) || {}).n || '一般';
 
-/* ---------- 练习 session 本地快照（继续上次刷题） ---------- */
+/* ---------- 练习 session 快照（继续上次刷题 / 多端续做） ---------- */
 const SS_KEY = 'kg_session_v1';
+/* 账号里的「骨架版」快照（只有题号，没有题干）：换设备接着做靠它。
+   整组题干传上去太重——复习一组最多 500 道，每答一题上传一次手机扛不住；
+   恢复时按题号把题干重新取回来（POST /api/session/cards）。 */
+const SSC_KEY = 'kg_session_v1:cloud';
+const SS_CLOUD = 'main';
+let SS_PUSH_TIMER = null;
+let SS_LAST_MERGE = 0;
 /* 快照按「自己 / 代看的谁」分键：否则陪伴者点进练习页会覆盖自己未交的卷子，
    或者把对方的半套卷当成自己的接着做（快照里带 gid，服务端会认它）。 */
 function ssKey() { return VIEWAS ? SS_KEY + ':as:' + VIEWAS : SS_KEY; }
@@ -321,31 +328,61 @@ const ANSWER_MODE_TIP = {
   instant: '边答边对：选完选项立即显示对错与解析，再按记忆强度自评。',
   deferred: '先答后对：作答时不提示对错，整组做完交卷后给出正确率报告，可查看错题解析或全部解析。',
 };
-function saveSession() {
-  try {
-    const S = state.session; if (!S || !S.queue || !S.queue.length || S.submitted) return;
-    localStorage.setItem(ssKey(), JSON.stringify({
-      mode: S.mode, cfg: S.cfg, queue: S.queue, idx: S.idx,
-      tally: S.tally, marked: Array.from(S.marked || []),
-      answerMode: S.answerMode, answers: S.answers || {}, spent: S.spent || {},
-      gid: S.gid || '', rev: S.rev || {},
-      // 模拟考试的截止时间要跟着快照走：刷新 / 切后台回来，倒计时还是原来那条命
-      examMeta: S.examMeta || null, examDeadline: S.examDeadline || 0,
-      reviewDurationMs: S.reviewDurationMs || 0, reviewTarget: S.reviewTarget || 0, reviewCount: S.reviewCount || 0, reviewPoolDone: !!S.reviewPoolDone, reviewEnded: !!S.reviewEnded,
-      reviewCounted: Array.from(S.reviewCounted || []),
-      kind: 'study', savedAt: Date.now(), cAcc: allElapsed(S), qAcc: qElapsed(S), qQid: S.qQid || null,
-      qTimes: S.qTimes || {},
-    }));
-  } catch (e) { /* localStorage 不可用（隐私模式等）时静默降级 */ }
+/* 一组还剩多少题：本地快照带整组题目(queue)，云端骨架只有题号(qids)。 */
+function sessionCount(o) {
+  if (!o) return 0;
+  if (o.queue && o.queue.length) return o.queue.length;
+  return Math.max((o.qids || []).length, +o.qcount || 0);
 }
-function loadSession() {
+/* 当前一组 → 快照对象。queue 是整组题目，上传云端前会被剥掉（见 sessionPortable）。 */
+function sessionSnapshot() {
+  const S = state.session;
+  if (!S || !S.queue || !S.queue.length || S.submitted) return null;
+  return {
+    kind: 'study', mode: S.mode, cfg: S.cfg || {}, revMode: !!S.revMode,
+    queue: S.queue, idx: S.idx,
+    tally: S.tally, marked: Array.from(S.marked || []),
+    answerMode: S.answerMode, answers: S.answers || {}, spent: S.spent || {},
+    gid: S.gid || '', rev: S.rev || {},
+    // 模拟考试的截止时间要跟着快照走：刷新 / 切后台 / 换设备回来，倒计时还是原来那条命
+    examMeta: S.examMeta || null, examDeadline: S.examDeadline || 0,
+    reviewDurationMs: S.reviewDurationMs || 0, reviewTarget: S.reviewTarget || 0, reviewCount: S.reviewCount || 0,
+    reviewPoolDone: !!S.reviewPoolDone, reviewEnded: !!S.reviewEnded,
+    reviewCounted: Array.from(S.reviewCounted || []),
+    savedAt: Date.now(), cAcc: allElapsed(S), qAcc: qElapsed(S), qQid: S.qQid || null,
+    qTimes: S.qTimes || {},
+    qids: S.queue.map(c => c && c.id).filter(Boolean), qcount: S.queue.length,
+  };
+}
+/* 上传云端的那一份：题干不上传，只留题号。 */
+function sessionPortable(o) {
+  if (!o) return null;
+  const p = Object.assign({}, o);
+  delete p.queue;
+  return p;
+}
+function saveSession() {
+  const o = sessionSnapshot(); if (!o) return;
+  try { localStorage.setItem(ssKey(), JSON.stringify(o)); } catch (e) { /* 隐私模式等：静默降级 */ }
+  try { sessionPushSoon(); } catch (e) { }   // 账号里留一份骨架，换设备才接得上
+}
+function readSnap(key) {
+  if (!key) return null;
   try {
-    const s = localStorage.getItem(ssKey()); if (!s) return null;
+    const s = localStorage.getItem(key); if (!s) return null;
     const o = JSON.parse(s);
-    if (!o || o.kind !== 'study' || !o.queue || !o.queue.length) return null;
-    if (o.idx >= o.queue.length) return null; // 已全部做完
+    if (!o || o.kind !== 'study') return null;
+    const n = sessionCount(o);
+    if (!n || o.idx >= n) return null; // 空组 / 已全部做完
     return o;
   } catch (e) { return null; }
+}
+/* 本机与账号里各存一份，谁新听谁的：只有在另一台设备上接着做过，云端才会更新。 */
+function loadSession() {
+  const local = readSnap(ssKey());
+  const cloud = VIEWAS ? null : readSnap(SSC_KEY);
+  if (local && cloud) return (+cloud.savedAt || 0) > (+local.savedAt || 0) ? cloud : local;
+  return local || cloud;
 }
 function loadSeen() {
   try { const a = JSON.parse(localStorage.getItem('kg_seen') || '[]'); return Array.isArray(a) ? a : []; }
@@ -360,14 +397,102 @@ function addSeen(qids) {
   } catch (e) { /* 隐私模式降级 */ }
 }
 
-function clearSession() { try { localStorage.removeItem(ssKey()); } catch (e) { } }
-function resumeSession() {
-  const o = loadSession();
+function clearSession() {
+  try { localStorage.removeItem(ssKey()); } catch (e) { }
+  if (!VIEWAS) { try { localStorage.removeItem(SSC_KEY); } catch (e) { } }
+  try { sessionPushClear(); } catch (e) { }   // 账号里那份一起收掉，否则换设备还会「续」到已做完的组
+}
+/* ---------- 多端续做：进度写进账号 ---------- */
+/* 作答 / 切题都会走 saveSession，这里 1.5 秒合并一次，别每题一次请求。 */
+function sessionPushSoon() {
+  if (!ME || !tok() || VIEWAS) return;
+  clearTimeout(SS_PUSH_TIMER);
+  SS_PUSH_TIMER = setTimeout(() => { SS_PUSH_TIMER = null; sessionPushNow().catch(() => { }); }, 1500);
+}
+function sessionPushNow() {
+  if (!ME || !tok() || VIEWAS) return Promise.resolve({ ok: false });
+  const o = sessionSnapshot(); if (!o) return Promise.resolve({ ok: false });
+  return POST('/api/session', { key: SS_CLOUD, data: sessionPortable(o) }).catch(() => ({ ok: false }));
+}
+function sessionPushClear() {
+  if (!ME || !tok() || VIEWAS) return;
+  clearTimeout(SS_PUSH_TIMER); SS_PUSH_TIMER = null;
+  POST('/api/session', { key: SS_CLOUD, clear: 1 }).catch(() => { });
+}
+/* 关页面 / 切后台：用 sendBeacon 把还没发出去的那一份送走 ——
+   1.5 秒的定时器在关页面时会被系统直接掐掉，进度就丢了。 */
+function sessionBeacon() {
+  if (!SS_PUSH_TIMER || !ME || !tok() || VIEWAS) return;
+  clearTimeout(SS_PUSH_TIMER); SS_PUSH_TIMER = null;
+  const o = sessionSnapshot(); if (!o) return;
+  const body = JSON.stringify({ key: SS_CLOUD, data: sessionPortable(o), token: tok() });
+  try {
+    if (navigator.sendBeacon && navigator.sendBeacon('/api/session', new Blob([body], { type: 'application/json' }))) return;
+  } catch (e) { /* 老浏览器没有 sendBeacon：退回普通请求 */ }
+  POST('/api/session', { key: SS_CLOUD, data: sessionPortable(o) }).catch(() => { });
+}
+/* 和账号里的进度对一次：另一台设备做到哪儿，本机总览页就要显示哪儿。
+   返回 true 表示云端更新（总览需要重画，「继续上次刷题」才会出现）。 */
+async function sessionMergeFromCloud() {
+  if (!ME || !tok() || VIEWAS) return false;
+  SS_LAST_MERGE = Date.now();
+  const local = readSnap(ssKey());
+  let remote = null;
+  try {
+    const r = await API('/api/session?key=' + SS_CLOUD);
+    if (r && r.ok && r.data && r.data.kind === 'study') remote = r.data;
+  } catch (e) { return false; }
+  const localAt = (local && +local.savedAt) || 0;
+  const remoteAt = (remote && +remote.savedAt) || 0;
+  if (remote && remoteAt > localAt) {
+    try { localStorage.setItem(SSC_KEY, JSON.stringify(remote)); } catch (e) { }
+    return true;
+  }
+  if (!remote) {
+    // 账号里已经没有进行中的组（在别的设备上做完了 / 清掉了）：本机这份骨架也该作废，
+    // 否则会「续」到一组已经交过卷的题，再做一遍就把成绩和记忆曲线重算了。
+    try { localStorage.removeItem(SSC_KEY); } catch (e) { }
+    if (local) sessionPushSoon();
+    return false;
+  }
+  // 本机更新：说明这台机器上有还没推上去的进度，直接推上去，别的设备才接得上
+  if (local && localAt > remoteAt) sessionPushSoon();
+  return false;
+}
+/* 云端骨架只有题号：先把题干按原顺序取回来，再交给 applySession 恢复。 */
+async function hydrateSession(o) {
+  const ids = (o.qids || []).slice(0, 600);
+  if (!ids.length) return null;
+  let r;
+  try { r = await POST('/api/session/cards', { ids, mode: o.mode || '' }); }
+  catch (e) { return null; }
+  const cards = (r && r.cards) || [];
+  if (!cards.length) return null;
+  // 题库里删过题时，取回来的题会比快照少：题号与题目对不上就把当前题号收进有效范围
+  const n = cards.length;
+  const idx = Math.min(Math.max(0, +o.idx || 0), n - 1);
+  return Object.assign({}, o, { queue: cards, qcount: n, idx });
+}
+async function resumeSession() {
+  let o = loadSession();
   if (!o) { clearSession(); return; }
+  if (!o.queue || !o.queue.length) {
+    loading('恢复上次进度…');
+    try { o = await hydrateSession(o); } catch (e) { o = null; }
+    if (!o) {
+      clearSession();
+      toast('上次进度恢复失败，请重新开始');
+      nav().catch(() => { });
+      return;
+    }
+  }
+  applySession(o);
+}
+function applySession(o) {
   // 修复「继续上次刷题」按了没反应：恢复路径必须补齐 session 全部字段，
   // 否则 renderCard 里 S.marked.has() / S.times.push() 抛 TypeError，页面停在原地。
   state.session = {
-    mode: o.mode, cfg: o.cfg || {}, queue: o.queue, idx: o.idx,
+    mode: o.mode, cfg: o.cfg || {}, revMode: !!o.revMode, queue: o.queue, idx: o.idx,
     phase: 'question', chosen: null, full: null,
     tally: o.tally || { done: 0, right: 0, wrong: 0 },
     marked: new Set(o.marked || []),
@@ -391,6 +516,7 @@ function resumeSession() {
     renderCard();
     ensureGid(state.session);        // 老快照没有组号：补建一组，回溯才接得上
     syncReviewIntervals(state.session);   // 快照里的四档天数可能已经过期，重新算
+    saveSession();                  // 恢复到本机后立即落盘：下次这台机器上还是这份进度
   } catch (e) {
     // 快照损坏 / 结构不兼容：清理后回总览，保证按钮永远不会「没反应」
     console.error('恢复练习失败，已清理本地快照', e);
@@ -1006,7 +1132,7 @@ async function viewDashboard() {
   syncDueNav(s.due_review);
   const saved = VIEWAS ? null : loadSession();
   const due = s.due_review > 0;
-  const resumeLabel = saved ? `继续${MODE_LABEL[saved.mode] || '练习'} · 第 ${saved.idx + 1}/${saved.queue.length} 题` : '';
+  const resumeLabel = saved ? `继续${MODE_LABEL[saved.mode] || '练习'} · 第 ${saved.idx + 1}/${sessionCount(saved)} 题` : '';
   const dueMod = new Map((s.due_by_module || []).map(row => [row.m, row.n]));
   const mastery = s.mastery || {};
   const mkeys = ['学习中', '初记', '短期', '长期', '稳固'];
@@ -4466,8 +4592,16 @@ document.addEventListener('visibilitychange', () => {
   stSync();
   if (document.hidden) stFlush(true, true);        // 切走前把已累计的学习时长报上去
   const S = state.session;
-  if (!S || S.submitted) return;
-  if (document.hidden) { captureInk(); clockPause(S); stopClock(); try { saveSession(); } catch (e) { } }
+  if (!S || S.submitted) {
+    // 没在答题：回到前台时看看另一台设备有没有新进度（比如 PC 上退出了、手机接着做）
+    if (!document.hidden && Date.now() - SS_LAST_MERGE > 20000) {
+      sessionMergeFromCloud().then(changed => {
+        if (changed && !state.session && (location.hash === '#/' || location.hash === '')) nav().catch(() => { });
+      }).catch(() => { });
+    }
+    return;
+  }
+  if (document.hidden) { captureInk(); clockPause(S); stopClock(); try { saveSession(); } catch (e) { } sessionBeacon(); }
   else if (document.getElementById('qtimer')) { startClock(); if (S.reviewDurationMs) startReviewCountdown(); }
 });
 window.addEventListener('pagehide', () => {
@@ -4478,6 +4612,7 @@ window.addEventListener('pagehide', () => {
   captureInk();
   clockPause(S);
   try { saveSession(); } catch (e) { }
+  sessionBeacon();                                 // 进度也要立刻送走，换设备才接得上
 });
 
 /* keyboard */
@@ -6623,7 +6758,7 @@ function learnHubHtml() {
   const saved = loadSession();
   const resume = saved ? `<button type="button" class="hub-resume">
     <span class="work-icon">${uiIcon('play')}</span><span><strong>继续${esc(MODE_LABEL[saved.mode] || '练习')}</strong>
-    <small>第 ${saved.idx + 1} / ${saved.queue.length} 题</small></span>${uiIcon('arrow')}
+    <small>第 ${saved.idx + 1} / ${sessionCount(saved)} 题</small></span>${uiIcon('arrow')}
   </button>` : '';
   return `<div class="hub-feature-grid">
     ${hubPanel('hub-goal', '今日进度', hubLink('#/settings?section=daily-goal', '设置目标'), '<div id="hub-goal-data" class="hub-data" aria-live="polite"></div>', 'hub-goal-panel')}
@@ -8402,6 +8537,13 @@ async function prefsFlush() {
     stBoot();          // 学习时长心跳：登录后开始按秒累计（做题 / 看解析 / 复习 三段分开记）
     liveStart();       // 答题状态心跳：陪伴者端据此实时看进度
     refreshSide().catch(() => { });
+    // 多端续做：和账号里的进度对一次。不 await —— 首屏不等这个请求；
+    // 发现另一台设备更新了就重画一次总览，「继续上次刷题」立刻出现。
+    sessionMergeFromCloud().then(changed => {
+      if (!changed || state.session) return;
+      const h = (location.hash || '#/').split('?')[0];
+      if (h === '#/') nav().catch(() => { });
+    }).catch(() => { });
   }
   nav().catch(() => { });
 

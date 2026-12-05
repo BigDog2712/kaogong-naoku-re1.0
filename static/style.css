@@ -289,9 +289,14 @@ html[data-theme="dark"] .tag.dropped{background:oklch(30% 0.055 32);color:oklch(
   padding:var(--s4);margin-bottom:var(--s4);max-height:230px;overflow:auto;
   color:var(--material-fg);font-size:14px;line-height:1.75}
 /* 图片型材料（资料分析图表）不套 230px 限高：整张图看得全，正文材料才需要限高省地方。
-   行内公式小图 flag="tex" 不算，否则一句话就撑开。 */
+   行内公式小图 flag="tex" 不算，否则一句话就撑开。
+   display:block 只能给图表，不能给公式图：那样每个「0.3%」都独占一行，
+   整段话被拆成「…环比下降」/「0.3%」/「，同比」/「4.9%」这样的碎片。 */
 .material:has(> p > img:not([flag="tex"])){max-height:none;overflow:visible}
-.material:has(> p > img:not([flag="tex"])) img{max-width:100%;height:auto;display:block}
+.material:has(> p > img:not([flag="tex"])) img:not([flag="tex"]){max-width:100%;height:auto;display:block}
+/* 行内公式贴着正文走：全局 img 的 2px 内边距 + 1px 边框是给图表用的，套在小公式上
+   会让一句话里凭空多出 6px 空隙、还比正文低半行。 */
+img[flag="tex"]{padding:0;border:0;background:transparent;border-radius:0}
 .m-hint{color:var(--ink-3);font-size:12px;font-weight:400}
 .material-wrap[open] summary{margin-bottom:var(--s2)}
 .mat-missing{background:oklch(96% 0.030 72);border:1px solid oklch(84% 0.070 72);
@@ -1093,7 +1098,7 @@ html[data-theme="dark"] .answer-sheet .qtool:hover{background:#22252a;color:#d6e
    暗色下铺深底会让数字和符号整片消失（资料分析、数量关系的分数/百分数最明显）。
    这里反相成浅字，底保持透明，既不打白块也不丢笔画。 */
 html[data-theme="dark"] img[flag="tex"]{
-  background:transparent;border-color:transparent;filter:invert(1) brightness(.92)}
+  background:transparent;border-color:transparent;filter:brightness(0) invert(1)}
 html[data-theme="dark"] .answer-sheet .material img:not([flag="tex"]){background:#191b1e}
 
 /* ===== 框选划线 ===== */
@@ -1498,7 +1503,7 @@ tr.qrow:hover td{background:var(--surface-2)}
 html[data-theme="dark"] .tlive-mat-b img[flag="tex"],
 html[data-theme="dark"] .tlive-stem-body img[flag="tex"],
 html[data-theme="dark"] .tq-full .material img[flag="tex"]{
-  background:transparent;border-color:transparent;filter:invert(1) brightness(.92)}
+  background:transparent;border-color:transparent;filter:brightness(0) invert(1)}
 
 /* 复习模式：解析直接展开，正确答案放在解析末尾并默认打码——先自评再核对 */
 .ans-open .reveal{margin:0 0 12px}

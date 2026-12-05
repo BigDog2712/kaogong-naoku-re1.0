@@ -20,6 +20,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP_JS = ROOT / "static" / "app.js"
 SERVER_PY = ROOT / "server.py"
+STYLE_CSS = ROOT / "static" / "style.css"
 
 
 def production_read_tx_class():
@@ -448,6 +449,192 @@ class StudyCreditAndReadTransactionTest(unittest.TestCase):
                 conn.rollback()
             self.read_tx_bindings["connection"] = None
             conn.close()
+
+
+def run_session_sync_js(function_names, store_init, test_body):
+    """Run the cross-device progress functions in a Node vm with a fake localStorage.
+
+    store_init is a dict of pre-seeded localStorage entries; test_body must end with
+    console.log(JSON.stringify(...)) so the assertions can read the outcome back.
+    """
+    if not shutil.which("node"):
+        raise unittest.SkipTest("Node.js is required for frontend runtime tests")
+    source = APP_JS.read_text(encoding="utf-8")
+    extracted = [extract_js_function(source, name) for name in function_names]
+    prelude = "\n".join([
+        "const store = new Map(Object.entries(" + json.dumps(store_init) + "));",
+        "const localStorage = {",
+        "  getItem: k => store.has(k) ? store.get(k) : null,",
+        "  setItem: (k, v) => store.set(k, String(v)),",
+        "  removeItem: k => store.delete(k)",
+        "};",
+        "const SS_KEY = 'kg_session_v1';",
+        "const SSC_KEY = 'kg_session_v1:cloud';",
+        "const SS_CLOUD = 'main';",
+        "let SS_PUSH_TIMER = null;",
+        "let SS_LAST_MERGE = 0;",
+        "let VIEWAS = '';",
+        "let ME = { id: 'u1' };",
+        "function tok() { return 'test-token'; }",
+        "const PUSHES = [];",
+        "let REMOTE = null;",
+        "let CARDS = [];",
+        "let POST_BODY = null;",
+        "function sessionPushSoon() { PUSHES.push('push'); }",
+        "async function API() { return { ok: true, data: REMOTE, saved_at: '' }; }",
+        "async function POST(p, b) { POST_BODY = b; return { ok: true, cards: CARDS }; }",
+        "globalThis.setRemote = v => { REMOTE = v; };",
+        "globalThis.setCards = v => { CARDS = v; };",
+        "globalThis.dump = () => ({ store: Array.from(store.entries()), pushes: PUSHES, postBody: POST_BODY });",
+    ] + extracted)
+    script = (
+        "const vm = require('node:vm');\n"
+        "const context = { console, location: { hash: '#/' } };\n"
+        "vm.createContext(context);\n"
+        "vm.runInContext(" + json.dumps(prelude + "\n" + test_body) + ", context);\n"
+    )
+    result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise AssertionError("Node vm failed: " + result.stderr)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise AssertionError("Node vm returned invalid JSON: " + result.stdout) from error
+
+
+LOCAL_SNAP = {
+    "kind": "study", "mode": "new", "idx": 2, "savedAt": 1000,
+    "queue": [{"id": 11}, {"id": 12}, {"id": 13}],
+    "qids": [11, 12, 13], "qcount": 3,
+}
+
+
+def cloud_snap(saved_at, idx=4, ids=(21, 22, 23, 24, 25), counts=None):
+    return {"kind": "study", "mode": "review", "idx": idx, "savedAt": saved_at,
+            "qids": list(ids), "qcount": counts if counts is not None else len(ids)}
+
+
+class CrossDeviceProgressTest(unittest.TestCase):
+    """换设备续做：云端骨架与本地快照谁新听谁的，题号要能换回题干。"""
+
+    def test_newer_cloud_skeleton_wins_over_stale_local(self):
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "loadSession"], {
+            "kg_session_v1": json.dumps(LOCAL_SNAP),
+            "kg_session_v1:cloud": json.dumps(cloud_snap(2000)),
+        }, """
+const saved = loadSession();
+console.log(JSON.stringify({ mode: saved.mode, idx: saved.idx, count: sessionCount(saved), hasQueue: !!(saved.queue && saved.queue.length) }));
+""")
+        self.assertEqual(result["mode"], "review")       # 手机上做到第 5 题，PC 上的旧进度不作数
+        self.assertEqual(result["idx"], 4)
+        self.assertEqual(result["count"], 5)
+        self.assertFalse(result["hasQueue"])
+
+    def test_newer_local_snapshot_wins_over_old_cloud_skeleton(self):
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "loadSession"], {
+            "kg_session_v1": json.dumps(LOCAL_SNAP),
+            "kg_session_v1:cloud": json.dumps(cloud_snap(500)),
+        }, """
+const saved = loadSession();
+console.log(JSON.stringify({ savedAt: saved.savedAt, count: sessionCount(saved) }));
+""")
+        self.assertEqual(result["savedAt"], 1000)
+        self.assertEqual(result["count"], 3)
+
+    def test_finished_group_is_not_resumable(self):
+        done = dict(LOCAL_SNAP, idx=3)
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "loadSession"], {
+            "kg_session_v1": json.dumps(done),
+        }, """
+console.log(JSON.stringify({ saved: loadSession() }));
+""")
+        self.assertIsNone(result["saved"])
+
+    def test_uploaded_snapshot_carries_ids_but_no_question_bodies(self):
+        result = run_session_sync_js(["sessionPortable"], {}, """
+const port = sessionPortable({ kind: 'study', queue: [{ id: 1, stem: '题干' }], qids: [1], idx: 0 });
+console.log(JSON.stringify({ port }));
+""")
+        self.assertNotIn("queue", result["port"])
+        self.assertEqual(result["port"]["qids"], [1])
+
+    def test_merge_stores_cloud_when_another_device_moved_on(self):
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "sessionMergeFromCloud"], {
+            "kg_session_v1": json.dumps(LOCAL_SNAP),
+        }, """
+(async () => {
+  setRemote(%s);
+  const changed = await sessionMergeFromCloud();
+  console.log(JSON.stringify({ changed, dump: dump() }));
+})();
+""" % json.dumps(cloud_snap(2000)))
+        self.assertTrue(result["changed"])
+        stored = dict(result["dump"]["store"])
+        self.assertEqual(json.loads(stored["kg_session_v1:cloud"])["idx"], 4)
+        self.assertEqual(result["dump"]["pushes"], [])   # 云端更新，不该反推上去
+
+    def test_merge_pushes_when_local_is_newer(self):
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "sessionMergeFromCloud"], {
+            "kg_session_v1": json.dumps(LOCAL_SNAP),
+            "kg_session_v1:cloud": json.dumps(cloud_snap(500)),
+        }, """
+(async () => {
+  const changed = await sessionMergeFromCloud();
+  console.log(JSON.stringify({ changed, dump: dump() }));
+})();
+""")
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["dump"]["pushes"], ["push"])
+
+    def test_merge_drops_skeleton_when_account_has_no_progress(self):
+        result = run_session_sync_js(["readSnap", "sessionCount", "ssKey", "sessionMergeFromCloud"], {
+            "kg_session_v1:cloud": json.dumps(cloud_snap(2000)),
+        }, """
+(async () => {
+  setRemote(null);
+  const changed = await sessionMergeFromCloud();
+  console.log(JSON.stringify({ changed, dump: dump() }));
+})();
+""")
+        self.assertFalse(result["changed"])
+        stored = dict(result["dump"]["store"])
+        # 在别的设备上已经做完：本机这份骨架必须作废，否则会「续」到一组已交卷的题
+        self.assertNotIn("kg_session_v1:cloud", stored)
+
+    def test_hydrate_restores_queue_and_clamps_index_when_cards_are_missing(self):
+        result = run_session_sync_js(["hydrateSession"], {}, """
+(async () => {
+  const cards = [{ id: 21 }, { id: 22 }];
+  setCards(cards);
+  const o = await hydrateSession({ mode: 'review', idx: 4, qids: [21, 22, 23, 24, 25], qcount: 5 });
+  console.log(JSON.stringify({ idx: o.idx, count: o.qcount, queue: o.queue.map(c => c.id), postBody: dump().postBody }));
+})();
+""")
+        self.assertEqual(result["idx"], 1)          # 题被删过：当前题号收进有效范围，别指到空位
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["queue"], [21, 22])
+        self.assertEqual(result["postBody"]["ids"], [21, 22, 23, 24, 25])
+
+
+class MaterialFormulaLayoutTest(unittest.TestCase):
+    """资料分析材料里的行内公式图不能被排版规则拆成一行一个。"""
+
+    def test_inline_formula_images_are_never_made_block(self):
+        css = STYLE_CSS.read_text(encoding="utf-8")
+        scoped = ".material:has(> p > img:not([flag=\"tex\"])) img:not([flag=\"tex\"]){"
+        self.assertIn(scoped, css)
+        # 图表要块级，公式图必须留在行内：scope 漏掉就变成「…环比下降」/「0.3%」/「，同比」碎成一片
+        unscoped = re.search(r'\.material:has\(> p > img:not\(\[flag="tex"\]\)\)\s+img\s*\{', css)
+        self.assertIsNone(unscoped, "display:block 又被套到了全部图片上")
+
+    def test_dark_formula_images_render_at_full_contrast(self):
+        css = STYLE_CSS.read_text(encoding="utf-8")
+        # 公式图是「透明底 + 近黑字」，暗色下必须整块反相成纯白；偏灰的 brightness 会把数字压暗
+        self.assertNotIn("invert(1) brightness(.92)", css)
+        self.assertNotIn("filter:brightness(1.16)", css)
+        self.assertIn("filter:brightness(0) invert(1)", css)
+        # 全局 img 的白底/边框/内边距是给图表用的，套在行内公式上会凭空多出空隙
+        self.assertIn('img[flag="tex"]{padding:0;border:0', css)
 
 
 if __name__ == "__main__":
